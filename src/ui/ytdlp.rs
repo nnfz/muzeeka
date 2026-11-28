@@ -986,6 +986,75 @@ fn starts_with_ignore_ascii(text: &str, prefix: &str) -> bool {
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
+pub(crate) fn imgbb_api_key_in(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("imgbb_api_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn imgbb_api_key() -> Option<String> {
+    let raw = fs::read_to_string(settings_path()).unwrap_or_default();
+    imgbb_api_key_in(&raw)
+}
+
+pub(crate) fn store_imgbb_key(key: &str) -> Result<(), String> {
+    let trimmed = key.trim();
+    let value = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
+    write_setting("imgbb_api_key", value)
+}
+
+pub(crate) fn discord_rpc_enabled() -> bool {
+    let raw = fs::read_to_string(settings_path()).unwrap_or_default();
+    discord_rpc_enabled_in(&raw)
+}
+
+pub(crate) fn discord_rpc_enabled_in(raw: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return true;
+    };
+    match value.get("discord_rpc_enabled") {
+        Some(Value::Bool(enabled)) => *enabled,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            !(text == "0" || text.eq_ignore_ascii_case("false"))
+        }
+        Some(Value::Number(number)) => number.as_i64() != Some(0),
+        _ => true,
+    }
+}
+
+pub(crate) fn store_discord_rpc(enabled: bool) -> Result<(), String> {
+    let path = settings_path();
+    let current = fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
+    let raw = if current.trim().is_empty() {
+        "{}"
+    } else {
+        current.as_str()
+    };
+    let mut parsed: Value =
+        serde_json::from_str(raw).unwrap_or_else(|_| Value::Object(Default::default()));
+    let object = parsed
+        .as_object_mut()
+        .ok_or_else(|| "settings.json is not an object".to_string())?;
+    if object.get("discord_rpc_enabled") == Some(&Value::Bool(enabled)) {
+        return Ok(());
+    }
+    object.insert("discord_rpc_enabled".into(), Value::Bool(enabled));
+    let text = serde_json::to_string_pretty(&parsed).map_err(|error| error.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    fs::write(path, text).map_err(|error| error.to_string())
+}
+
 pub(crate) fn auto_video_bg_enabled() -> bool {
     let raw = fs::read_to_string(settings_path()).unwrap_or_default();
     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
@@ -1193,6 +1262,40 @@ mod tests {
         assert!(looks_like_playlist_url(
             "https://www.youtube.com/playlist?list=PL123"
         ));
+    }
+
+    #[test]
+    fn discord_presence_defaults_on_and_reads_the_saved_flag() {
+        assert!(discord_rpc_enabled_in(""));
+        assert!(discord_rpc_enabled_in("{"));
+        assert!(discord_rpc_enabled_in(r#"{"download_folder":"D:\\in"}"#));
+        assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":false}"#));
+        assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":"false"}"#));
+        assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":"0"}"#));
+        assert!(discord_rpc_enabled_in(r#"{"discord_rpc_enabled":true}"#));
+    }
+
+    #[test]
+    fn imgbb_key_reads_trimmed_text_and_ignores_blank() {
+        assert_eq!(imgbb_api_key_in(""), None);
+        assert_eq!(imgbb_api_key_in("{"), None);
+        assert_eq!(imgbb_api_key_in(r#"{"discord_rpc_enabled":false}"#), None);
+        assert_eq!(
+            imgbb_api_key_in(r#"{"imgbb_api_key":"  abc  "}"#).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(imgbb_api_key_in(r#"{"imgbb_api_key":"   "}"#), None);
+        let raw = r#"{"discord_rpc_enabled":false,"imgbb_api_key":"secret"}"#;
+        let cleared = merge_setting(raw, "imgbb_api_key", None).unwrap();
+        let value: Value = serde_json::from_str(&cleared).unwrap();
+        assert!(value.get("imgbb_api_key").is_none());
+        assert_eq!(value["discord_rpc_enabled"], false);
+        let stored = merge_setting(&cleared, "imgbb_api_key", Some("  key-1  ")).unwrap();
+        assert_eq!(imgbb_api_key_in(&stored).as_deref(), Some("key-1"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&stored).unwrap()["discord_rpc_enabled"],
+            false
+        );
     }
 
     #[test]

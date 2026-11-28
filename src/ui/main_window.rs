@@ -813,6 +813,7 @@ impl MainWindow {
                 return;
             }
             cx.defer(|cx| {
+                muzeeka::audio::discord_rpc::shutdown_active();
                 crate::ui::plugins::shutdown(cx);
                 for window in cx.windows() {
                     let _ = window.update(cx, |_, window, _| window.remove_window());

@@ -25,6 +25,10 @@ pub struct SettingsWindow {
     armed: Option<gpui::SharedString>,
     audio: audio::AudioUi,
     preset_name: gpui::Entity<TextField>,
+    imgbb_key: gpui::Entity<TextField>,
+    imgbb_blur: Option<gpui::Subscription>,
+    imgbb_applied: String,
+    imgbb_error: Option<String>,
     download_menu: bool,
     download_error: Option<String>,
     plugins: plugins_page::PluginUi,
@@ -33,6 +37,7 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     pub fn new(session: gpui::Entity<Session>, use_ui_font: bool, cx: &mut Context<Self>) -> Self {
+        let saved_imgbb = ytdlp::imgbb_api_key().unwrap_or_default();
         Self {
             session,
             focus: cx.focus_handle(),
@@ -48,6 +53,10 @@ impl SettingsWindow {
                     |_window, _app| {},
                 )
             }),
+            imgbb_key: make_imgbb_field(&saved_imgbb, cx),
+            imgbb_blur: None,
+            imgbb_applied: saved_imgbb,
+            imgbb_error: None,
             download_menu: false,
             download_error: None,
             plugins: plugins_page::PluginUi::new(),
@@ -115,6 +124,7 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.wire_imgbb_blur(window, cx);
         let section = self.section;
         let session = self.session.clone();
         div()
@@ -316,8 +326,9 @@ impl SettingsWindow {
                         "Show the current track in Discord",
                         discord,
                         cx,
-                        |session| session.discord_rpc = !session.discord_rpc,
+                        |session| session.toggle_discord_rpc(),
                     ))
+                    .child(self.imgbb_key_row(cx))
                     .child(self.toggle_row(
                         "auto-video",
                         "Auto video backgrounds",
@@ -329,6 +340,96 @@ impl SettingsWindow {
                     .child(self.density_row(density, cx))
                     .child(self.shuffle_row(order, cx)),
             )
+    }
+
+    fn wire_imgbb_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.imgbb_blur.is_some() {
+            return;
+        }
+        let handle = self.imgbb_key.read(cx).focus.clone();
+        self.imgbb_blur = Some(cx.on_blur(&handle, window, |this, _window, cx| {
+            let text = this.imgbb_key.read(cx).content.to_string();
+            this.store_imgbb_key(&text, true, cx);
+        }));
+    }
+
+    fn store_imgbb_key(&mut self, raw: &str, retry: bool, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        match ytdlp::store_imgbb_key(trimmed) {
+            Ok(()) => {
+                muzeeka::audio::discord_rpc::set_cover_upload_key(if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                });
+                let clear_error = self.imgbb_error.take().is_some();
+                if retry && trimmed != self.imgbb_applied {
+                    self.imgbb_applied = trimmed.to_string();
+                    muzeeka::audio::discord_rpc::forget_failed_cover_uploads();
+                    if let Some(engine) = self.session.read(cx).engine.as_ref() {
+                        engine.sync_discord();
+                    }
+                }
+                if clear_error {
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                if self.imgbb_error.as_deref() != Some(error.as_str()) {
+                    self.imgbb_error = Some(error);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn imgbb_key_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(div().text_size(px(13.)).child("imgBB API key"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(
+                                "Uploads a local cover when search has no image. Free keys: imgbb.com",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("imgbb-key-field")
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded_md()
+                    .bg(theme::bg_elevated())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let handle = this.imgbb_key.read(cx).focus.clone();
+                            handle.focus(window, cx);
+                        }),
+                    )
+                    .child(self.imgbb_key.clone()),
+            )
+            .when_some(self.imgbb_error.clone(), |row, error| {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::danger())
+                        .child(error),
+                )
+            })
+            .into_any_element()
     }
 
     fn density_row(&self, density: PlaylistDensity, cx: &mut Context<Self>) -> AnyElement {
@@ -928,6 +1029,35 @@ fn switch(
                 .when(on, |knob| knob.ml(px(16.))),
         )
         .into_any_element()
+}
+
+fn make_imgbb_field(initial: &str, cx: &mut Context<SettingsWindow>) -> gpui::Entity<TextField> {
+    let initial = initial.to_string();
+    let settings = cx.entity().clone();
+    cx.new(move |cx| {
+        let change_host = settings.clone();
+        let submit_host = settings.clone();
+        let mut field = TextField::new(
+            cx,
+            "Paste key",
+            move |text, _window, app| {
+                let text = text.to_string();
+                let _ = change_host.update(app, |this, cx| {
+                    this.store_imgbb_key(&text, false, cx);
+                });
+            },
+            |_window, _app| {},
+        )
+        .element_id("imgbb-key");
+        field.set_on_submit(move |text, _window, app| {
+            let text = text.to_string();
+            let _ = submit_host.update(app, |this, cx| {
+                this.store_imgbb_key(&text, true, cx);
+            });
+        });
+        field.replace_text(initial, cx);
+        field
+    })
 }
 
 fn section_heading(title: &'static str, detail: &'static str) -> AnyElement {

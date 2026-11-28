@@ -343,7 +343,7 @@ impl Session {
             queue: Vec::new(),
             shuffle_order: Vec::new(),
             rng: 0x1234_5678,
-            discord_rpc: true,
+            discord_rpc: crate::ui::ytdlp::discord_rpc_enabled(),
             auto_video_bg: crate::ui::ytdlp::auto_video_bg_enabled(),
             order_mode: OrderMode::Shuffle,
             playlist_density: PlaylistDensity::Normal,
@@ -367,6 +367,7 @@ impl Session {
         };
         session.rebuild_indexes();
         session.restore_queue();
+        session.publish_discord_notes();
         session
     }
 
@@ -387,7 +388,7 @@ impl Session {
             queue: Vec::new(),
             shuffle_order: Vec::new(),
             rng: 0x1234_5678,
-            discord_rpc: true,
+            discord_rpc: crate::ui::ytdlp::discord_rpc_enabled(),
             auto_video_bg: false,
             order_mode: OrderMode::Shuffle,
             playlist_density: PlaylistDensity::Normal,
@@ -547,6 +548,40 @@ impl Session {
         self.list_epoch
     }
 
+    pub(crate) fn toggle_discord_rpc(&mut self) {
+        self.discord_rpc = !self.discord_rpc;
+        if let Err(error) = crate::ui::ytdlp::store_discord_rpc(self.discord_rpc) {
+            self.push_notice(error);
+        }
+        if let Some(engine) = &self.engine {
+            engine.set_discord_enabled(self.discord_rpc);
+        }
+    }
+
+    fn publish_discord_notes(&self) {
+        let notes: Vec<_> = self
+            .tracks
+            .iter()
+            .map(|track| muzeeka::audio::discord_rpc::LibraryTrackNote {
+                path: track.path.clone(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                cover: track.cover.as_ref().map(cover_for_discord),
+            })
+            .collect();
+        muzeeka::audio::discord_rpc::note_library(&notes);
+    }
+
+    fn refresh_discord_if_current(&self, id: TrackId) {
+        if self.current != Some(id) {
+            return;
+        }
+        if let Some(engine) = &self.engine {
+            engine.sync_discord();
+        }
+    }
+
     pub(crate) fn toggle_auto_video_bg(&mut self) {
         self.auto_video_bg = !self.auto_video_bg;
         if let Err(error) = crate::ui::ytdlp::store_auto_video_bg(self.auto_video_bg) {
@@ -595,6 +630,8 @@ impl Session {
             });
         }
         self.list_epoch = self.list_epoch.wrapping_add(1);
+        self.publish_discord_notes();
+        self.refresh_discord_if_current(id);
     }
 
     pub(crate) fn apply_cover_paths(&mut self, ids: &[TrackId], cover: Option<PathBuf>) {
@@ -607,6 +644,12 @@ impl Session {
             }
         }
         self.list_epoch = self.list_epoch.wrapping_add(1);
+        self.publish_discord_notes();
+        if ids.iter().any(|id| self.current == Some(*id)) {
+            if let Some(engine) = &self.engine {
+                engine.sync_discord();
+            }
+        }
     }
 
     pub(crate) fn refresh_lyrics(&mut self, id: TrackId) {
@@ -1092,9 +1135,8 @@ impl Session {
     }
 
     pub fn create_playlist(&mut self) {
-        let n = self.playlists.len() + 1;
-        let id = format!("playlist-{n}");
-        let name = format!("Playlist {n}");
+        let id = fresh_playlist_id(&self.playlists);
+        let name = next_playlist_label(&self.playlists);
         if let Err(error) = self.insert_playlist(&id, &name) {
             self.push_notice(error);
             return;
@@ -1692,6 +1734,7 @@ impl Session {
             }
         }
         self.rebuild_indexes();
+        self.publish_discord_notes();
     }
 
     fn link_staged(&mut self, playlist_id: Option<&str>, id: TrackId, at: Option<usize>) -> bool {
@@ -1762,6 +1805,7 @@ impl Session {
         }
         self.search_folds.clear();
         self.rebuild_indexes();
+        self.publish_discord_notes();
     }
 
     fn write_playlist_name(&self, id: &str, name: &str) -> Result<(), String> {
@@ -3575,6 +3619,20 @@ fn cover_mime(path: &std::path::Path) -> String {
     .to_string()
 }
 
+fn next_playlist_label(playlists: &[Playlist]) -> String {
+    let mut index = playlists.len() + 1;
+    loop {
+        let name = format!("Playlist {index}");
+        if !playlists
+            .iter()
+            .any(|playlist| playlist.name.eq_ignore_ascii_case(&name))
+        {
+            return name;
+        }
+        index += 1;
+    }
+}
+
 fn fresh_playlist_id(playlists: &[Playlist]) -> String {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3587,6 +3645,16 @@ fn fresh_playlist_id(playlists: &[Playlist]) -> String {
         }
     }
     format!("pl-{millis:x}-x")
+}
+
+/// Discord wants the larger file. The library index prefers the thumb.
+fn cover_for_discord(path: &PathBuf) -> String {
+    let text = path.to_string_lossy();
+    let full = text.replacen("-thumb.", "-full.", 1);
+    if full != text && PathBuf::from(&full).is_file() {
+        return full;
+    }
+    text.into_owned()
 }
 
 impl Drop for Session {
@@ -3611,6 +3679,32 @@ mod tests {
     use super::catalog::{self, LoadedLibrary};
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn a_new_playlist_does_not_reuse_a_deleted_id() {
+        let mut session = Session::preview();
+        session.playlists = vec![Playlist {
+            id: "playlist-2".into(),
+            name: "Playlist 2".into(),
+            track_ids: Vec::new(),
+            cover: None,
+            cover_path: None,
+            mix_mode: false,
+        }];
+        session.create_playlist();
+        assert_eq!(session.playlists.len(), 2);
+        let created = session.playlists.last().unwrap();
+        assert_ne!(created.id, "playlist-2");
+        assert_ne!(created.name, "Playlist 2");
+        assert_eq!(
+            session
+                .playlists
+                .iter()
+                .filter(|playlist| playlist.id == created.id)
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn download_spot_stays_in_the_open_playlist() {

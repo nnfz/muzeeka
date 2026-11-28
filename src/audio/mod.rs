@@ -1,10 +1,15 @@
 pub mod bass;
 pub mod biquad;
 pub mod bpm;
+mod cover_search;
+mod cover_url_cache;
 pub mod cover_write;
 pub mod cue;
 pub mod dev_log;
+mod discord_pipe;
 pub mod discord_rpc;
+mod imgbb;
+mod musicbrainz;
 pub mod dsp_chain;
 pub mod equalizer;
 pub mod events;

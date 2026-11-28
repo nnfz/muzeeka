@@ -1300,6 +1300,9 @@ impl Player {
         }
         self.set_source_active(true);
         self.record_play_stat(&track_path_for_stats);
+        // The poll only publishes while it sees a stable Playing state.
+        // Push here so the track is up even when BASS reports Stalled.
+        self.sync_discord_presence();
         Ok(())
     }
 
@@ -4052,6 +4055,7 @@ impl Player {
             });
         }
 
+        self.sync_discord_presence();
         Ok(())
     }
 
@@ -4076,7 +4080,9 @@ impl Player {
             } else {
                 Err("Nothing is playing".into())
             }
-        })
+        })?;
+        self.sync_discord_presence();
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<(), String> {
@@ -4103,6 +4109,7 @@ impl Player {
             self.emit_mix_preview_active(false);
         }
         self.set_source_active(false);
+        self.sync_discord_presence();
         Ok(())
     }
 
@@ -4882,29 +4889,35 @@ impl Player {
         }
 
         if let Ok(mut rpc_state) = rpc_for_main.lock() {
-            if *rpc_state != Some(snapshot.state) {
-                if snapshot.state == PlaybackState::Paused
-                    || snapshot.state == PlaybackState::Stopped
-                    || *rpc_state == Some(PlaybackState::Paused)
-                {
-                    player_for_main.sync_discord_presence();
-                    if let Ok(mut last_sync) = rpc_sync_for_main.lock() {
-                        *last_sync = Instant::now();
-                    }
-                }
-                *rpc_state = Some(snapshot.state);
-            } else if snapshot.state == PlaybackState::Playing {
-                let due = rpc_sync_for_main
-                    .lock()
-                    .map(|last| last.elapsed() >= Duration::from_millis(RPC_POSITION_SYNC_MS))
-                    .unwrap_or(false);
-                if due {
-                    player_for_main.sync_discord_presence();
-                    if let Ok(mut last_sync) = rpc_sync_for_main.lock() {
-                        *last_sync = Instant::now();
-                    }
+            // BASS_MIXER_NONSTOP with a full device buffer reports Stalled while
+            // audio is still coming out. Playing and Stalled flip often enough
+            // that a "stay in Playing for 5s" gate never opens.
+            let previous = *rpc_state;
+            let bucket_changed = previous.map(Self::discord_bucket)
+                != Some(Self::discord_bucket(snapshot.state));
+            let audible = matches!(
+                snapshot.state,
+                PlaybackState::Playing | PlaybackState::Stalled
+            );
+            let due = rpc_sync_for_main
+                .lock()
+                .map(|last| last.elapsed() >= Duration::from_millis(RPC_POSITION_SYNC_MS))
+                .unwrap_or(false);
+            if bucket_changed || (audible && due) {
+                player_for_main.sync_discord_presence();
+                if let Ok(mut last_sync) = rpc_sync_for_main.lock() {
+                    *last_sync = Instant::now();
                 }
             }
+            *rpc_state = Some(snapshot.state);
+        }
+    }
+
+    fn discord_bucket(state: PlaybackState) -> u8 {
+        match state {
+            PlaybackState::Playing | PlaybackState::Stalled => 0,
+            PlaybackState::Paused => 1,
+            PlaybackState::Stopped => 2,
         }
     }
 }

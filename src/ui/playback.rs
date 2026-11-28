@@ -5,6 +5,7 @@ use std::thread;
 
 use serde::{Deserialize, Serialize};
 
+use muzeeka::audio::discord_rpc::DiscordPresence;
 use muzeeka::audio::dsp_chain::{ChainSlotSettings, EffectSettings, MAX_SLOTS};
 use muzeeka::audio::equalizer::EqualizerSettings;
 use muzeeka::audio::events::EventSink;
@@ -17,6 +18,7 @@ pub struct Engine {
     player: Player,
     pub warning: Option<String>,
     fallback_rate: Arc<AtomicU32>,
+    discord: DiscordPresence,
 }
 
 #[derive(Clone)]
@@ -127,6 +129,11 @@ impl Engine {
         player.start_position_emitter(sink);
         let fallback_rate = Arc::new(AtomicU32::new(rack.playback_rate.to_bits()));
         install_library_hook(&player, Arc::clone(&fallback_rate));
+        let discord = muzeeka::audio::discord_rpc::start(
+            catalog::app_data_dir(),
+            crate::ui::ytdlp::discord_rpc_enabled(),
+        );
+        player.set_discord_presence(discord.clone());
         eprintln!(
             "[audio] BASS ready, {} DSP slot{}",
             rack.chain.len(),
@@ -136,7 +143,19 @@ impl Engine {
             player,
             warning,
             fallback_rate,
+            discord,
         })
+    }
+
+    pub fn set_discord_enabled(&self, enabled: bool) {
+        self.discord.configure(enabled);
+        if enabled {
+            self.discord.force_update(&self.player.get_state());
+        }
+    }
+
+    pub fn sync_discord(&self) {
+        self.discord.force_update(&self.player.get_state());
     }
 
     pub fn apply_chain(&self, slots: Vec<ChainSlotSettings>) -> Result<(), String> {
@@ -250,6 +269,12 @@ impl Engine {
             .current_file
             .as_deref()
             .is_some_and(|open| same_audio_path(open, path))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.discord.shutdown();
     }
 }
 
