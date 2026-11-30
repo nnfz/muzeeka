@@ -30,7 +30,7 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default = "default_main")]
+    #[serde(default)]
     pub main: String,
     #[serde(default)]
     pub runtime: Option<String>,
@@ -138,40 +138,11 @@ impl PluginManifest {
     }
 }
 
-fn default_main() -> String {
-    "index.js".into()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PluginRuntime {
-    Js,
-    Native,
-}
-
-impl PluginManifest {
-    pub fn runtime(&self) -> PluginRuntime {
-        match self
-            .runtime
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-        {
-            Some(s) if s == "native" || s == "dll" => PluginRuntime::Native,
-            Some(s) if s == "js" || s == "javascript" => PluginRuntime::Js,
-            _ => {
-                let ext = std::path::Path::new(&self.main)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext == "dll" {
-                    PluginRuntime::Native
-                } else {
-                    PluginRuntime::Js
-                }
-            }
-        }
-    }
+fn main_is_dll(main: &str) -> bool {
+    std::path::Path::new(main)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
 }
 
 impl PluginManifest {
@@ -194,15 +165,7 @@ impl PluginManifest {
         if self.name.trim().is_empty() {
             return Err("Plugin name is empty".into());
         }
-        if let Some(runtime) = &self.runtime {
-            let r = runtime.trim().to_ascii_lowercase();
-            if !matches!(r.as_str(), "js" | "javascript" | "native" | "dll") {
-                return Err(format!(
-                    "Unknown runtime '{runtime}' in {}. Use \"js\" or \"native\".",
-                    self.id
-                ));
-            }
-        }
+        self.require_native_dll()?;
         for perm in &self.permissions {
             if !ALL_PERMISSIONS.contains(&perm.as_str()) {
                 return Err(format!("Unknown permission '{perm}' in {}", self.id));
@@ -219,6 +182,31 @@ impl PluginManifest {
                     spec.key, self.id
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn require_native_dll(&self) -> Result<(), String> {
+        if let Some(runtime) = &self.runtime {
+            let runtime_name = runtime.trim().to_ascii_lowercase();
+            if matches!(runtime_name.as_str(), "js" | "javascript") {
+                return Err(format!(
+                    "JavaScript plugins are not supported ({}).",
+                    self.id
+                ));
+            }
+            if !matches!(runtime_name.as_str(), "native" | "dll") {
+                return Err(format!(
+                    "Unknown runtime '{runtime}' in {}. Use \"native\".",
+                    self.id
+                ));
+            }
+        }
+        if !main_is_dll(&self.main) {
+            return Err(format!(
+                "Plugin {} must be a native DLL (main is '{}').",
+                self.id, self.main
+            ));
         }
         Ok(())
     }
@@ -251,6 +239,8 @@ mod tests {
         let raw = r#"{
             "id": "user.game-ost",
             "name": "Game OST",
+            "main": "game.dll",
+            "runtime": "native",
             "permissions": ["library:read", "library:write"],
             "settings": [{ "key": "gain", "type": "slider", "min": 0, "max": 10, "step": 2, "default": 3 }]
         }"#;
@@ -265,9 +255,32 @@ mod tests {
         let manifest = PluginManifest {
             id: "user.bad".into(),
             name: "Bad".into(),
+            main: "bad.dll".into(),
+            runtime: Some("native".into()),
             permissions: vec!["library:destroy".into()],
             ..PluginManifest::default()
         };
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn javascript_plugins_are_rejected() {
+        let script = PluginManifest {
+            id: "user.remote".into(),
+            name: "Remote".into(),
+            main: "index.js".into(),
+            runtime: Some("js".into()),
+            ..PluginManifest::default()
+        };
+        let error = script.validate().unwrap_err();
+        assert!(error.contains("JavaScript plugins are not supported"));
+
+        let implied = PluginManifest {
+            id: "user.remote".into(),
+            name: "Remote".into(),
+            main: "index.js".into(),
+            ..PluginManifest::default()
+        };
+        assert!(implied.validate().is_err());
     }
 }

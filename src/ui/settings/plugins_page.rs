@@ -8,7 +8,7 @@ use gpui::{
 use serde_json::{json, Value};
 
 use super::SettingsWindow;
-use crate::ui::plugins::{PluginInfo, PluginRuntime, PluginSettingSpec, SettingKind};
+use crate::ui::plugins::{PluginInfo, PluginSettingSpec, SettingKind};
 use crate::ui::session::SettingsSection;
 use crate::ui::text_field::TextField;
 use crate::ui::theme;
@@ -21,6 +21,15 @@ pub(super) struct PluginUi {
     bounds: HashMap<String, Bounds<Pixels>>,
     pub(super) due: bool,
     refreshed: Instant,
+    catalog: Vec<crate::ui::plugins::store::CatalogPlugin>,
+    catalog_commit: String,
+    catalog_started: bool,
+    catalog_loading: bool,
+    store_error: Option<String>,
+    notice: Option<String>,
+    busy: Option<String>,
+    show_store: bool,
+    confirm_delete: Option<String>,
 }
 
 impl PluginUi {
@@ -33,6 +42,15 @@ impl PluginUi {
             bounds: HashMap::new(),
             due: false,
             refreshed: Instant::now(),
+            catalog: Vec::new(),
+            catalog_commit: String::new(),
+            catalog_started: false,
+            catalog_loading: false,
+            store_error: None,
+            notice: None,
+            busy: None,
+            show_store: false,
+            confirm_delete: None,
         }
     }
 }
@@ -40,6 +58,9 @@ impl PluginUi {
 impl SettingsWindow {
     pub(super) fn refresh_plugins(&mut self, cx: &mut Context<Self>) -> bool {
         if self.section != SettingsSection::Plugins {
+            return false;
+        }
+        if self.plugins.busy.is_some() {
             return false;
         }
         let due = self.plugins.due || self.plugins.refreshed.elapsed() >= Duration::from_secs(1);
@@ -99,79 +120,259 @@ impl SettingsWindow {
     pub(super) fn plugins_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let dir = crate::ui::plugins::plugins_dir().display().to_string();
         let error = self.plugins.error.clone();
+        let notice = self.plugins.notice.clone();
         let list = self.plugins.list.clone();
         let cards: Vec<AnyElement> = list
             .iter()
             .map(|plugin| self.plugin_card(plugin, cx))
             .collect();
 
+        let show_store = self.plugins.show_store;
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(super::section_heading(
-                "Plugins",
-                "Extensions loaded from the plugins folder.",
-            ))
-            .child(
-                super::card().py(px(10.)).child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(16.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w(px(0.))
-                                .gap(px(2.))
-                                .child(div().text_size(px(13.)).child("Folder"))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme::text_muted())
-                                        .child(dir),
-                                ),
-                        )
-                        .child(self.settings_button(
-                            "plugins-open-folder",
-                            "Open",
-                            cx,
-                            |this, cx| {
-                                if let Err(error) = crate::ui::plugins::open_plugins_dir() {
-                                    this.plugins.error = Some(error);
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                ),
-            )
-            .when_some(error, |page, error| {
+            .child(self.plugins_header(cx))
+            .when(!show_store, |page| {
                 page.child(
+                    super::card().py(px(10.)).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(13.)).child("Folder"))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme::text_muted())
+                                            .child(dir),
+                                    ),
+                            )
+                            .child(self.settings_button(
+                                "plugins-open-folder",
+                                "Open",
+                                cx,
+                                |this, cx| {
+                                    if let Err(error) = crate::ui::plugins::open_plugins_dir() {
+                                        this.plugins.error = Some(error);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                    ),
+                )
+                .when_some(error, |page, error| {
+                    page.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::danger())
+                            .child(error),
+                    )
+                })
+                .when_some(notice, |page, notice| {
+                    page.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(notice),
+                    )
+                })
+                .children(cards)
+                .when(list.is_empty(), |page| {
+                    page.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child("No plugins found."),
+                    )
+                })
+            })
+            .when(show_store, |page| page.child(self.store_block(&list, cx)))
+            .into_any_element()
+    }
+
+    fn plugins_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let detail = if self.plugins.show_store {
+            "github.com/nnfz/muzeeka-plugins"
+        } else {
+            "Extensions loaded from the plugins folder."
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Plugins"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(detail),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(4.))
+                    .p(px(2.))
+                    .rounded_md()
+                    .bg(theme::bg_deep())
+                    .child(self.plugin_tab(
+                        "plugins-tab-installed",
+                        "Installed",
+                        !self.plugins.show_store,
+                        false,
+                        cx,
+                    ))
+                    .child(self.plugin_tab(
+                        "plugins-tab-store",
+                        "Store",
+                        self.plugins.show_store,
+                        true,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn plugin_tab(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        store: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(if active {
+                theme::text()
+            } else {
+                theme::text_secondary()
+            })
+            .when(active, |tab| tab.bg(theme::accent_soft()))
+            .hover_style(|style| {
+                style.bg(if active {
+                    theme::accent_soft()
+                } else {
+                    theme::hover()
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.arm(id);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if !this.armed(id) {
+                        return;
+                    }
+                    this.plugins.show_store = store;
+                    if store && !this.plugins.catalog_started {
+                        this.fetch_store(cx);
+                    }
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn store_block(&self, installed: &[PluginInfo], cx: &mut Context<Self>) -> AnyElement {
+        let catalog = self.plugins.catalog.clone();
+        let cards: Vec<AnyElement> = catalog
+            .iter()
+            .map(|plugin| self.store_card(plugin, installed, cx))
+            .collect();
+        let loading = self.plugins.catalog_loading;
+        let refresh_label = if loading { "Loading…" } else { "Refresh" };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div().flex().justify_end().child(self.settings_button(
+                    "store-refresh",
+                    refresh_label,
+                    cx,
+                    |this, cx| {
+                        this.fetch_store(cx);
+                    },
+                )),
+            )
+            .when_some(self.plugins.store_error.clone(), |block, error| {
+                block.child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::danger())
                         .child(error),
                 )
             })
-            .children(cards)
-            .when(list.is_empty(), |page| {
-                page.child(
+            .when_some(self.plugins.notice.clone(), |block, notice| {
+                block.child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child("No plugins found."),
+                        .child(notice),
                 )
             })
+            .when(
+                cards.is_empty() && self.plugins.store_error.is_none(),
+                |block| {
+                    let message = if loading || !self.plugins.catalog_started {
+                        "Loading the store…"
+                    } else {
+                        "No plugins in the store."
+                    };
+                    block.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(theme::text_muted())
+                            .child(message),
+                    )
+                },
+            )
+            .children(cards)
             .into_any_element()
     }
 
-    fn plugin_card(&self, plugin: &PluginInfo, cx: &mut Context<Self>) -> AnyElement {
-        let runtime = match plugin.runtime {
-            PluginRuntime::Native => "native",
-            PluginRuntime::Js => "js",
-        };
+    fn store_card(
+        &self,
+        plugin: &crate::ui::plugins::store::CatalogPlugin,
+        installed: &[PluginInfo],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut meta = plugin.id.clone();
         if !plugin.version.is_empty() {
             meta.push_str(" · ");
@@ -181,8 +382,199 @@ impl SettingsWindow {
             meta.push_str(" · ");
             meta.push_str(&plugin.author);
         }
-        meta.push_str(" · ");
-        meta.push_str(runtime);
+        let state = store_state(plugin, installed);
+        let busy = self.plugins.busy.as_deref() == Some(plugin.folder.as_str());
+        let label = if busy {
+            "Downloading…"
+        } else {
+            match state {
+                StoreState::Missing => "Download",
+                StoreState::Installed => "Installed",
+                StoreState::Update => "Update",
+            }
+        };
+        let folder = plugin.folder.clone();
+        let can_press =
+            !busy && !matches!(state, StoreState::Installed) && self.plugins.busy.is_none();
+
+        super::card()
+            .py(px(8.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).child(plugin.name.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_muted())
+                                    .child(meta),
+                            )
+                            .when(!plugin.description.is_empty(), |col| {
+                                let description = plugin.description.clone();
+                                col.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme::text_muted())
+                                        .child(description),
+                                )
+                            }),
+                    )
+                    .child(self.store_button(&folder, label, can_press, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn store_button(
+        &self,
+        folder: &str,
+        label: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = SharedString::from(format!("store-get:{folder}"));
+        let arm_id = id.clone();
+        let release_id = id.clone();
+        let folder = folder.to_string();
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded_md()
+            .bg(theme::bg_elevated())
+            .text_size(px(12.))
+            .text_color(if enabled {
+                theme::text()
+            } else {
+                theme::text_muted()
+            })
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover_style(|style| style.bg(theme::hover()))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _cx| {
+                    if enabled {
+                        this.arm(arm_id.clone());
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if !enabled || this.armed.as_ref() != Some(&release_id) {
+                        return;
+                    }
+                    this.install_store_plugin(&folder, cx);
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn fetch_store(&mut self, cx: &mut Context<Self>) {
+        if self.plugins.catalog_loading {
+            return;
+        }
+        self.plugins.catalog_started = true;
+        self.plugins.catalog_loading = true;
+        self.plugins.store_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { crate::ui::plugins::store::fetch_catalog() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.plugins.catalog_loading = false;
+                match result {
+                    Ok(catalog) => {
+                        view.plugins.catalog = catalog.plugins;
+                        view.plugins.catalog_commit = catalog.commit;
+                        view.plugins.store_error = catalog.warning;
+                    }
+                    Err(error) => view.plugins.store_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_store_plugin(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if self.plugins.busy.is_some() {
+            return;
+        }
+        self.plugins.busy = Some(folder.to_string());
+        self.plugins.notice = None;
+        self.plugins.store_error = None;
+        let folder = folder.to_string();
+        let commit = self.plugins.catalog_commit.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let downloaded = cx
+                .background_executor()
+                .spawn(async move { crate::ui::plugins::store::download(&folder, &commit) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let outcome = match downloaded {
+                    Ok(ready) => {
+                        crate::ui::plugins::release(cx, &ready.id);
+                        crate::ui::plugins::store::commit(&ready.staging, &ready.dest)
+                            .map(|()| ready.name)
+                    }
+                    Err(error) => Err(error),
+                };
+                view.plugins.busy = None;
+                match outcome {
+                    Ok(name) => {
+                        view.plugins.notice = Some(format!("Installed {name}"));
+                        view.plugins.store_error = None;
+                        view.reload_plugins(cx);
+                    }
+                    Err(error) => {
+                        view.plugins.store_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn plugin_card(&self, plugin: &PluginInfo, cx: &mut Context<Self>) -> AnyElement {
+        let mut meta = plugin.id.clone();
+        if !plugin.version.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&plugin.version);
+        }
+        if !plugin.author.is_empty() {
+            meta.push_str(" · ");
+            meta.push_str(&plugin.author);
+        }
+        let update = self.plugins.catalog.iter().find(|item| {
+            item.id == plugin.id
+                && crate::ui::plugins::store::versions_differ(&plugin.version, &item.version)
+        });
+        let update_folder = update.map(|item| item.folder.clone());
+        if let Some(next) = update {
+            meta.push_str(" → ");
+            meta.push_str(next.version.trim());
+        }
 
         let settings: Vec<AnyElement> = plugin
             .settings
@@ -244,6 +636,13 @@ impl SettingsWindow {
                             .gap(px(8.))
                             .flex_shrink_0()
                             .children(http_badge(&plugin.http))
+                            .child(self.delete_plugin_button(&plugin.id, cx))
+                            .when_some(update_folder, |row, folder| {
+                                let busy = self.plugins.busy.as_deref() == Some(folder.as_str());
+                                let label = if busy { "Downloading…" } else { "Update" };
+                                let can_press = !busy && self.plugins.busy.is_none();
+                                row.child(self.store_button(&folder, label, can_press, cx))
+                            })
                             .child(self.plugin_switch(&plugin.id, plugin.enabled, cx)),
                     ),
             )
@@ -729,6 +1128,75 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    fn delete_plugin_button(&self, plugin_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let confirming = self.plugins.confirm_delete.as_deref() == Some(plugin_id);
+        let label = if confirming { "Delete?" } else { "Delete" };
+        let id = SharedString::from(format!("plugin-delete:{plugin_id}"));
+        let arm_id = id.clone();
+        let release_id = id.clone();
+        let plugin_id = plugin_id.to_string();
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded_md()
+            .bg(theme::bg_elevated())
+            .text_size(px(12.))
+            .text_color(theme::danger())
+            .cursor_pointer()
+            .hover_style(|style| style.bg(theme::hover()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _cx| {
+                    this.arm(arm_id.clone());
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if this.armed.as_ref() != Some(&release_id) || this.plugins.busy.is_some() {
+                        return;
+                    }
+                    if this.plugins.confirm_delete.as_deref() == Some(plugin_id.as_str()) {
+                        this.plugins.confirm_delete = None;
+                        this.uninstall_plugin(&plugin_id, cx);
+                    } else {
+                        this.plugins.confirm_delete = Some(plugin_id.clone());
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn uninstall_plugin(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.plugins.busy.is_some() {
+            return;
+        }
+        let name = self
+            .plugins
+            .list
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .map(|plugin| plugin.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        match crate::ui::plugins::uninstall(cx, id) {
+            Ok(()) => {
+                self.plugins.error = None;
+                self.plugins.notice = Some(format!("Removed {name}"));
+                self.reload_plugins(cx);
+            }
+            Err(error) => {
+                self.plugins.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
     fn set_plugin_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
         match crate::ui::plugins::set_enabled(cx, id, enabled) {
             Ok(_) => {
@@ -826,6 +1294,27 @@ impl SettingsWindow {
             _ => return,
         };
         self.write_plugin_setting(plugin_id, key, value, cx);
+    }
+}
+
+enum StoreState {
+    Missing,
+    Installed,
+    Update,
+}
+
+fn store_state(
+    plugin: &crate::ui::plugins::store::CatalogPlugin,
+    installed: &[PluginInfo],
+) -> StoreState {
+    match installed.iter().find(|item| item.id == plugin.id) {
+        None => StoreState::Missing,
+        Some(item)
+            if !crate::ui::plugins::store::versions_differ(&item.version, &plugin.version) =>
+        {
+            StoreState::Installed
+        }
+        Some(_) => StoreState::Update,
     }
 }
 

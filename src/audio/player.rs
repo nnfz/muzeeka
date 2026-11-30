@@ -4893,8 +4893,8 @@ impl Player {
             // audio is still coming out. Playing and Stalled flip often enough
             // that a "stay in Playing for 5s" gate never opens.
             let previous = *rpc_state;
-            let bucket_changed = previous.map(Self::discord_bucket)
-                != Some(Self::discord_bucket(snapshot.state));
+            let bucket_changed =
+                previous.map(Self::discord_bucket) != Some(Self::discord_bucket(snapshot.state));
             let audible = matches!(
                 snapshot.state,
                 PlaybackState::Playing | PlaybackState::Stalled

@@ -3,19 +3,19 @@ mod control;
 mod host;
 mod http;
 mod http_server;
-mod js;
 mod log;
 mod manifest;
 pub(crate) mod model;
 mod native;
 mod paths;
 mod registry;
+pub(crate) mod store;
 
 use gpui::{App, Entity};
 use serde_json::Value;
 
 pub use http_server::HttpStatus;
-pub use manifest::{PluginRuntime, PluginSettingSpec, SettingKind};
+pub use manifest::{PluginSettingSpec, SettingKind};
 pub use model::ImportRequest;
 pub use registry::PluginInfo;
 
@@ -78,6 +78,23 @@ pub fn set_config(cx: &mut App, id: &str, patch: Value) -> Result<Value, String>
         let registry = registry::registry().ok_or_else(|| "Plugins are not running".to_string())?;
         registry.set_plugin_settings(&id, patch)
     })
+}
+
+pub fn uninstall(cx: &mut App, id: &str) -> Result<(), String> {
+    let id = id.to_string();
+    bridge::enter(cx, || {
+        let registry = registry::registry().ok_or_else(|| "Plugins are not running".to_string())?;
+        registry.uninstall(&id)
+    })
+}
+
+pub fn release(cx: &mut App, id: &str) {
+    let id = id.to_string();
+    bridge::enter(cx, || {
+        if let Some(registry) = registry::registry() {
+            registry.release_for_update(&id);
+        }
+    });
 }
 
 pub fn open_plugins_dir() -> Result<(), String> {

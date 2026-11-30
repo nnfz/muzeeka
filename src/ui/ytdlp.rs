@@ -1270,7 +1270,9 @@ mod tests {
         assert!(discord_rpc_enabled_in("{"));
         assert!(discord_rpc_enabled_in(r#"{"download_folder":"D:\\in"}"#));
         assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":false}"#));
-        assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":"false"}"#));
+        assert!(!discord_rpc_enabled_in(
+            r#"{"discord_rpc_enabled":"false"}"#
+        ));
         assert!(!discord_rpc_enabled_in(r#"{"discord_rpc_enabled":"0"}"#));
         assert!(discord_rpc_enabled_in(r#"{"discord_rpc_enabled":true}"#));
     }

@@ -7,8 +7,8 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, InteractiveElement,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement, Pixels, Point, ShapedLine, SharedString, Styled, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window,
+    ParentElement, Pixels, Point, ShapedLine, SharedString, Styled, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window,
 };
 
 use crate::ui::theme;
@@ -677,10 +677,7 @@ impl EntityInputHandler for TextField {
         }
         let last_layout = self.last_layout.as_ref()?;
         Some(Bounds::from_corners(
-            point(
-                bounds.left() + x_at(last_layout, range.start),
-                bounds.top(),
-            ),
+            point(bounds.left() + x_at(last_layout, range.start), bounds.top()),
             point(
                 bounds.left() + x_at(last_layout, range.end),
                 bounds.bottom(),
@@ -710,7 +707,10 @@ fn line_box(line: &ShapedLine) -> Pixels {
 
 fn x_at(line: &ShapedLine, index: usize) -> Pixels {
     line.platform_layout
-        .caret_bounds(CaretPosition::attached_to_next_cluster(index), line_box(line))
+        .caret_bounds(
+            CaretPosition::attached_to_next_cluster(index),
+            line_box(line),
+        )
         .map(|bounds| bounds.origin.x)
         .unwrap_or(px(0.))
 }
@@ -868,14 +868,8 @@ impl Element for TextElement {
             (
                 Some(
                     PaintQuad::new(Bounds::from_corners(
-                        point(
-                            origin_x + x_at(&line, selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            origin_x + x_at(&line, selected_range.end),
-                            bounds.bottom(),
-                        ),
+                        point(origin_x + x_at(&line, selected_range.start), bounds.top()),
+                        point(origin_x + x_at(&line, selected_range.end), bounds.bottom()),
                     ))
                     .background(theme::accent_soft()),
                 ),
@@ -1049,11 +1043,7 @@ impl TextElement {
                     strikethrough: None,
                     letter_spacing: None,
                 };
-                lines.push(
-                    window
-                        .text_system()
-                        .shape_line(display, font_size, &[run]),
-                );
+                lines.push(window.text_system().shape_line(display, font_size, &[run]));
                 offset += line.len() + 1;
                 match next {
                     Some(next) => rest = next,
@@ -1102,10 +1092,7 @@ impl TextElement {
                 selections.push(
                     PaintQuad::new(Bounds::from_corners(
                         point(bounds.left() + x_at(layout, sel_start - start), y),
-                        point(
-                            bounds.left() + x_at(layout, sel_end - start),
-                            y + line_h,
-                        ),
+                        point(bounds.left() + x_at(layout, sel_end - start), y + line_h),
                     ))
                     .background(theme::accent_soft()),
                 );

@@ -144,19 +144,13 @@ impl DiscordPipe {
 
     fn finish(&self, overlapped: &mut Overlapped, pending: bool) -> Result<u32, String> {
         if pending {
-            let wait =
-                unsafe { WaitForSingleObject(self.event.as_raw_handle(), IO_TIMEOUT_MS) };
+            let wait = unsafe { WaitForSingleObject(self.event.as_raw_handle(), IO_TIMEOUT_MS) };
             if wait == WAIT_TIMEOUT {
                 unsafe { CancelIoEx(self.handle.as_raw_handle(), overlapped) };
                 unsafe { WaitForSingleObject(self.event.as_raw_handle(), 200) };
                 let mut ignored = 0u32;
                 unsafe {
-                    GetOverlappedResult(
-                        self.handle.as_raw_handle(),
-                        overlapped,
-                        &mut ignored,
-                        0,
-                    )
+                    GetOverlappedResult(self.handle.as_raw_handle(), overlapped, &mut ignored, 0)
                 };
                 return Err("discord pipe timed out".into());
             }
@@ -166,12 +160,7 @@ impl DiscordPipe {
         }
         let mut transferred = 0u32;
         let ok = unsafe {
-            GetOverlappedResult(
-                self.handle.as_raw_handle(),
-                overlapped,
-                &mut transferred,
-                0,
-            )
+            GetOverlappedResult(self.handle.as_raw_handle(), overlapped, &mut transferred, 0)
         };
         if ok == 0 {
             let err = unsafe { GetLastError() };
@@ -196,7 +185,11 @@ impl DiscordPipe {
                 &mut overlapped,
             )
         };
-        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         let pending = ok == 0 && err == ERROR_IO_PENDING;
         if ok == 0 && !pending {
             return Err(format!("discord write failed ({err})"));
@@ -226,7 +219,11 @@ impl DiscordPipe {
                 &mut overlapped,
             )
         };
-        let err = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
         let pending = ok == 0 && err == ERROR_IO_PENDING;
         if ok == 0 && !pending && err != ERROR_MORE_DATA {
             return Err(format!("discord read failed ({err})"));
@@ -243,7 +240,8 @@ impl DiscordPipe {
         if len > MAX_FRAME.saturating_sub(8) || n < 8 + len {
             return Err("discord frame was truncated".into());
         }
-        String::from_utf8(buf[8..8 + len].to_vec()).map_err(|_| "discord frame was not utf-8".into())
+        String::from_utf8(buf[8..8 + len].to_vec())
+            .map_err(|_| "discord frame was not utf-8".into())
     }
 }
 

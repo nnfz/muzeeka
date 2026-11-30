@@ -554,7 +554,8 @@ impl MainWindow {
                     .child(self.title_cell(&track, current))
                     .child({
                         let base_color = if lit { row_color } else { theme::bg_surface() };
-                        let album_fade_id = SharedString::from(format!("track-album-fade-{}", id.0));
+                        let album_fade_id =
+                            SharedString::from(format!("track-album-fade-{}", id.0));
                         div()
                             .relative()
                             .w(px(self.album_width))
@@ -877,8 +878,20 @@ pub(crate) fn like_face(
                     div()
                         .absolute()
                         .inset_0()
-                        .child(like_glyph(icons::HEART, color, icon_size, 1.0 - fill, scale))
-                        .child(like_glyph(icons::HEART_FILLED, color, icon_size, fill, scale)),
+                        .child(like_glyph(
+                            icons::HEART,
+                            color,
+                            icon_size,
+                            1.0 - fill,
+                            scale,
+                        ))
+                        .child(like_glyph(
+                            icons::HEART_FILLED,
+                            color,
+                            icon_size,
+                            fill,
+                            scale,
+                        )),
                 )
             },
         )

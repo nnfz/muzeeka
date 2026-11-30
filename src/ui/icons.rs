@@ -1,4 +1,6 @@
-use gpui::{px, rgb_to_hsla, size, svg, Hsla, IntoElement, Pixels, Rgba, Styled, Svg, Transformation};
+use gpui::{
+    px, rgb_to_hsla, size, svg, Hsla, IntoElement, Pixels, Rgba, Styled, Svg, Transformation,
+};
 
 pub fn icon(data: &'static [u8], color: Rgba, box_size: Pixels) -> impl IntoElement {
     let (width, height) = fit_size(data, box_size);

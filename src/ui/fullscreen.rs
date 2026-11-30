@@ -1344,6 +1344,7 @@ impl MainWindow {
             .flex()
             .flex_col()
             .gap(px(10.))
+            .occlude()
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.fullscreen.chrome_hover = *over;
                 cx.notify();
@@ -1381,14 +1382,12 @@ impl MainWindow {
                     }
                 }))
                 .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.stop_propagation()),
-                )
-                .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.stop_propagation()),
                 )
-                .on_scroll_wheel(cx.listener(|_, _: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation()))
+                .on_scroll_wheel(
+                    cx.listener(|_, _: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation()),
+                )
                 .children(backdrop_layers)
                 .child(
                     div()
@@ -1409,6 +1408,15 @@ impl MainWindow {
                             linear_color_stop(black_a(0.0), 0.55),
                             linear_color_stop(black_a(0.6), 1.0),
                         )),
+                )
+                .child(
+                    div()
+                        .id("fs-drag")
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .size_full()
+                        .window_control_area(WindowControlArea::Drag),
                 )
                 .child(content)
                 .child(top_bar)
@@ -1558,14 +1566,16 @@ impl MainWindow {
                                                 .child(artist.clone()),
                                         ),
                                 )
-                                .child(like_face(
-                                    like,
-                                    liked,
-                                    (40. * s).round(),
-                                    (22. * s).round(),
-                                    theme::text(),
-                                    false,
-                                )),
+                                .child(
+                                    div().occlude().child(like_face(
+                                        like,
+                                        liked,
+                                        (40. * s).round(),
+                                        (22. * s).round(),
+                                        theme::text(),
+                                        false,
+                                    )),
+                                ),
                         )
                 },
             ))
@@ -1859,18 +1869,21 @@ impl MainWindow {
             .relative()
             .size_full()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
-                cx.stop_propagation();
-                let delta = match event.delta {
-                    gpui::ScrollDelta::Lines(lines) => lines.y * 48.,
-                    gpui::ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
-                };
-                if delta == 0.0 {
-                    return;
-                }
-                this.fullscreen.wheel(delta, untimed);
-                cx.notify();
-            }))
+            .occlude()
+            .on_scroll_wheel(
+                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                    cx.stop_propagation();
+                    let delta = match event.delta {
+                        gpui::ScrollDelta::Lines(lines) => lines.y * 48.,
+                        gpui::ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
+                    };
+                    if delta == 0.0 {
+                        return;
+                    }
+                    this.fullscreen.wheel(delta, untimed);
+                    cx.notify();
+                }),
+            )
             .child(viewport_probe)
             .child(
                 div()

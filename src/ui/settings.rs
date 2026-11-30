@@ -95,10 +95,7 @@ impl SettingsWindow {
         cx: &mut App,
     ) -> Option<WindowHandle<Self>> {
         if let Some(handle) = existing {
-            if handle
-                .update(cx, |_, window, _| window.activate())
-                .is_ok()
-            {
+            if handle.update(cx, |_, window, _| window.activate()).is_ok() {
                 return Some(handle);
             }
         }
@@ -400,8 +397,8 @@ impl SettingsWindow {
                             .text_size(px(12.))
                             .text_color(theme::text_muted())
                             .child(
-                                "Uploads a local cover when search has no image. Free keys: imgbb.com",
-                            ),
+                            "Uploads a local cover when search has no image. Free keys: imgbb.com",
+                        ),
                     ),
             )
             .child(

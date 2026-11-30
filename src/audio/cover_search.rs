@@ -89,13 +89,17 @@ enum LookupOutcome {
 pub fn lookup_itunes(artist: &str, title: &str, album: Option<&str>) -> Option<String> {
     cached_lookup("itunes", artist, title, album, || {
         // One request at a time. Apple asks for about 20 searches a minute.
-        paced(&ITUNES_GATE, ITUNES_GAP, || itunes_fetch(artist, title, album))
+        paced(&ITUNES_GATE, ITUNES_GAP, || {
+            itunes_fetch(artist, title, album)
+        })
     })
 }
 
 pub fn lookup_deezer(artist: &str, title: &str, album: Option<&str>) -> Option<String> {
     cached_lookup("deezer", artist, title, album, || {
-        paced(&DEEZER_GATE, DEEZER_GAP, || deezer_fetch(artist, title, album))
+        paced(&DEEZER_GATE, DEEZER_GAP, || {
+            deezer_fetch(artist, title, album)
+        })
     })
 }
 
@@ -177,16 +181,18 @@ fn itunes_fetch(artist: &str, title: &str, album: Option<&str>) -> LookupOutcome
 
 fn deezer_fetch(artist: &str, title: &str, album: Option<&str>) -> LookupOutcome {
     let query = deezer_query(artist, title, album);
-    let url = format!(
-        "{DEEZER_SEARCH}?q={}&limit=8",
-        urlencoding::encode(&query)
-    );
+    let url = format!("{DEEZER_SEARCH}?q={}&limit=8", urlencoding::encode(&query));
     let search: DeezerSearch = match http_get_json("deezer", &url) {
         Ok(Some(body)) => body,
         Ok(None) => return LookupOutcome::Miss,
         Err(outcome) => return outcome,
     };
-    if search.data.as_ref().map(|rows| rows.is_empty()).unwrap_or(true) {
+    if search
+        .data
+        .as_ref()
+        .map(|rows| rows.is_empty())
+        .unwrap_or(true)
+    {
         if search.error.is_some() {
             let kind = search
                 .error
@@ -346,7 +352,9 @@ fn quote_term(value: &str) -> String {
 fn choose<'a>(artist: &str, title: &str, album: Option<&str>, hits: &'a [Hit]) -> Option<&'a str> {
     let mut best: Option<(i32, &'a str)> = None;
     for hit in hits {
-        if hit.art.is_empty() || !artists_match(artist, &hit.artist) || !titles_match(title, &hit.title)
+        if hit.art.is_empty()
+            || !artists_match(artist, &hit.artist)
+            || !titles_match(title, &hit.title)
         {
             continue;
         }
@@ -389,7 +397,11 @@ fn significant_tokens(value: &str) -> Vec<String> {
         .filter(|token| !is_noise(token))
         .cloned()
         .collect();
-    if stripped.is_empty() { all } else { stripped }
+    if stripped.is_empty() {
+        all
+    } else {
+        stripped
+    }
 }
 
 fn fold_tokens(value: &str) -> Vec<String> {

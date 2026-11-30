@@ -635,9 +635,7 @@ impl MainWindow {
         let session = self.session.read(cx);
         let slot_h = crate::ui::sidebar::playlist_slot_h(session.playlist_density);
         (0..session.playlists.len())
-            .map(|index| {
-                crate::ui::sidebar::PLAYLIST_LIST_PAD_TOP + (index as f32 + 0.5) * slot_h
-            })
+            .map(|index| crate::ui::sidebar::PLAYLIST_LIST_PAD_TOP + (index as f32 + 0.5) * slot_h)
             .collect()
     }
 
@@ -724,7 +722,8 @@ impl MainWindow {
             },
             |bounds, tint, window, _app| {
                 if tint {
-                    window.paint_quad(gpui::PaintQuad::new(bounds).background(theme::accent_soft()));
+                    window
+                        .paint_quad(gpui::PaintQuad::new(bounds).background(theme::accent_soft()));
                 }
             },
         )

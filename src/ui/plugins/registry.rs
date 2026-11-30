@@ -11,8 +11,7 @@ use serde_json::Value;
 use super::bridge;
 use super::host::{load_settings, save_settings, PluginHost};
 use super::http_server::HttpStatus;
-use super::js::JsEngine;
-use super::manifest::{PluginManifest, PluginRuntime};
+use super::manifest::PluginManifest;
 use super::native::NativeEngine;
 use super::paths;
 
@@ -28,7 +27,6 @@ pub struct PluginInfo {
     pub permissions: Vec<String>,
     pub settings: Vec<super::manifest::PluginSettingSpec>,
     pub config: serde_json::Value,
-    pub runtime: PluginRuntime,
     pub error: Option<String>,
     pub http: HttpStatus,
     pub log: Vec<String>,
@@ -55,7 +53,6 @@ struct Inner {
 
 pub struct PluginRegistry {
     host: PluginHost,
-    js: JsEngine,
     native: Arc<NativeEngine>,
     inner: Mutex<Inner>,
 }
@@ -68,12 +65,10 @@ impl PluginRegistry {
             return existing;
         }
         let host = PluginHost::new();
-        let js = JsEngine::spawn();
         let native = Arc::new(NativeEngine::new());
         let state = load_state().unwrap_or_default();
         let registry = Arc::new(Self {
             host,
-            js,
             native,
             inner: Mutex::new(Inner {
                 plugins: HashMap::new(),
@@ -155,47 +150,33 @@ impl PluginRegistry {
         if let Ok(resolved) = self.resolved_config(id) {
             let _ = save_settings(id, &resolved);
         }
-        let (runtime, main, permissions, dir) = {
+        let (main, permissions, dir) = {
             let inner = self.inner.lock();
             let plugin = inner
                 .plugins
                 .get(id)
                 .ok_or_else(|| format!("Unknown plugin {id}"))?;
             (
-                plugin.manifest.runtime(),
                 plugin.dir.join(&plugin.manifest.main),
                 plugin.manifest.permissions.clone(),
                 plugin.dir.clone(),
             )
         };
-        match runtime {
-            PluginRuntime::Js => {
-                let source = fs::read_to_string(&main)
-                    .map_err(|error| format!("Failed to read {}: {error}", main.display()))?;
-                self.js
-                    .start(id, source, permissions, dir, self.host.clone())
-            }
-            PluginRuntime::Native => {
-                let native = Arc::clone(&self.native);
-                let host = self.host.clone();
-                let id = id.to_string();
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::Builder::new()
-                    .name(format!("plugin-start-{id}"))
-                    .spawn(move || {
-                        let result = native.start(&id, &main, permissions, dir, host);
-                        let _ = tx.send(result);
-                    })
-                    .map_err(|error| format!("Failed to start plugin thread: {error}"))?;
-                bridge::wait_on_ui(&rx, Duration::from_secs(30))?
-            }
-        }
+        let native = Arc::clone(&self.native);
+        let host = self.host.clone();
+        let id = id.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name(format!("plugin-start-{id}"))
+            .spawn(move || {
+                let result = native.start(&id, &main, permissions, dir, host);
+                let _ = tx.send(result);
+            })
+            .map_err(|error| format!("Failed to start plugin thread: {error}"))?;
+        bridge::wait_on_ui(&rx, Duration::from_secs(30))?
     }
 
     fn stop_plugin(&self, id: &str) {
-        if let Err(err) = self.js.stop(id) {
-            eprintln!("[plugins] stop js {id}: {err}");
-        }
         let native = Arc::clone(&self.native);
         let id_owned = id.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -237,7 +218,6 @@ impl PluginRegistry {
                     permissions: plugin.manifest.permissions.clone(),
                     settings: plugin.manifest.settings.clone(),
                     config: plugin.manifest.resolved_config(&stored),
-                    runtime: plugin.manifest.runtime(),
                     error: plugin.error.clone(),
                     http: self.host.http.status(&plugin.manifest.id),
                     log: super::log::recent(&plugin.manifest.id),
@@ -335,6 +315,50 @@ impl PluginRegistry {
         self.host.http.stop_all();
     }
 
+    pub fn plugin_dir(&self, id: &str) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .plugins
+            .get(id)
+            .map(|plugin| plugin.dir.clone())
+    }
+
+    /// Unload a running plugin so its folder can be replaced. The enabled flag stays.
+    pub fn release_for_update(&self, id: &str) {
+        let running = self.inner.lock().started.contains(id);
+        if !running {
+            return;
+        }
+        self.stop_plugin(id);
+        self.inner.lock().started.remove(id);
+    }
+
+    /// Unload the plugin and delete its folder. Settings in app data stay.
+    pub fn uninstall(&self, id: &str) -> Result<(), String> {
+        let dir = {
+            let inner = self.inner.lock();
+            inner
+                .plugins
+                .get(id)
+                .map(|plugin| plugin.dir.clone())
+                .ok_or_else(|| format!("Unknown plugin {id}"))?
+        };
+        let root = paths::plugins_dir();
+        ensure_deletable(&root, &dir)?;
+        self.stop_plugin(id);
+        // Leave `started` set until the folder is gone. Clearing it early lets
+        // the next rescan load the DLL again and lock the files we are deleting.
+        remove_plugin_dir(&dir)?;
+        {
+            let mut inner = self.inner.lock();
+            inner.state.enabled.remove(id);
+            inner.plugins.remove(id);
+            inner.started.remove(id);
+        }
+        self.persist_state();
+        Ok(())
+    }
+
     fn persist_state(&self) {
         let state = self.inner.lock().state.clone();
         if let Ok(path) = paths::registry_state_path() {
@@ -362,6 +386,54 @@ fn load_state() -> Result<RegistryState, String> {
     serde_json::from_str(&raw).map_err(|error| error.to_string())
 }
 
+fn include_plugin_dir(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name != "sdk"
+}
+
+fn ensure_deletable(root: &Path, dir: &Path) -> Result<(), String> {
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !include_plugin_dir(name) {
+        return Err(format!("Refusing to delete '{name}'"));
+    }
+    if !dir.is_dir() {
+        return Err("Plugin folder is already gone".into());
+    }
+    let root = normalize_existing(root);
+    let parent = normalize_existing(dir.parent().unwrap_or(dir));
+    if parent != root {
+        return Err("Refusing to delete outside the plugins folder".into());
+    }
+    Ok(())
+}
+
+fn normalize_existing(path: &Path) -> PathBuf {
+    let raw = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = raw.to_string_lossy();
+    PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text.as_ref()))
+}
+
+fn remove_plugin_dir(path: &Path) -> Result<(), String> {
+    let mut last = None;
+    for attempt in 0..15 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = Some(error),
+        }
+        if attempt + 1 < 15 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(format!(
+        "Could not delete {}: {}",
+        path.display(),
+        last.map(|error| error.to_string())
+            .unwrap_or_else(|| "unknown error".into())
+    ))
+}
+
 fn scan_dir(root: &Path, out: &mut HashMap<String, LoadedPlugin>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -371,7 +443,11 @@ fn scan_dir(root: &Path, out: &mut HashMap<String, LoadedPlugin>) {
         if !path.is_dir() {
             continue;
         }
-        if path.file_name().and_then(|name| name.to_str()) == Some("sdk") {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !include_plugin_dir(name) {
             continue;
         }
         let manifest_path = path.join("plugin.json");
@@ -391,5 +467,43 @@ fn scan_dir(root: &Path, out: &mut HashMap<String, LoadedPlugin>) {
                 eprintln!("[plugins] skip {}: {err}", path.display());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_deletable, fs, include_plugin_dir, remove_plugin_dir};
+
+    #[test]
+    fn store_staging_and_sdk_are_not_scanned() {
+        assert!(include_plugin_dir("osu-lazer"));
+        assert!(include_plugin_dir("stream-server"));
+        assert!(!include_plugin_dir("sdk"));
+        assert!(!include_plugin_dir(".download-osu-lazer"));
+        assert!(!include_plugin_dir(".osu-lazer.bak"));
+        assert!(!include_plugin_dir(""));
+    }
+
+    #[test]
+    fn uninstall_only_deletes_a_plugin_folder_inside_the_plugins_root() {
+        let root = std::env::temp_dir().join(format!(
+            "muzeeka-uninstall-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("remote")).unwrap();
+        fs::create_dir_all(root.join("sdk")).unwrap();
+        fs::create_dir_all(root.join(".download-remote")).unwrap();
+        fs::create_dir_all(root.join("remote").join("ui")).unwrap();
+
+        assert!(ensure_deletable(&root, &root.join("remote")).is_ok());
+        assert!(ensure_deletable(&root, &root.join("sdk")).is_err());
+        assert!(ensure_deletable(&root, &root.join(".download-remote")).is_err());
+        assert!(ensure_deletable(&root, &root.join("remote").join("ui")).is_err());
+
+        remove_plugin_dir(&root.join("remote")).unwrap();
+        assert!(!root.join("remote").exists());
+        assert!(root.join("sdk").is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 }

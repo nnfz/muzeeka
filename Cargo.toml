@@ -16,7 +16,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 futures-util = "0.3"
 axum = "0.8"
 tower-http = { version = "0.6", features = ["cors", "fs"] }
-boa_engine = "0.20"
 if-addrs = "0.13"
 crossbeam-channel = "0.5"
 

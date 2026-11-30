@@ -145,7 +145,9 @@ fn api_key() -> Option<String> {
 }
 
 fn memory_get(key: &str) -> Option<Option<String>> {
-    let mut cache = UPLOAD_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cache = UPLOAD_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if let Some(pos) = cache.iter().position(|(cached, _)| cached == key) {
         let entry = cache.remove(pos);
         let value = entry.1.clone();
@@ -156,7 +158,9 @@ fn memory_get(key: &str) -> Option<Option<String>> {
 }
 
 fn memory_put(key: String, value: Option<String>) {
-    let mut cache = UPLOAD_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    let mut cache = UPLOAD_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     cache.retain(|(cached, _)| cached != &key);
     if cache.len() >= MEMORY_CACHE_CAP {
         cache.remove(0);

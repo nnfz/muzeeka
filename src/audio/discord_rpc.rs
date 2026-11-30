@@ -302,7 +302,6 @@ impl DiscordPresence {
             payload.duration.round() as i64,
         )
     }
-
 }
 
 fn worker(inner: Arc<Mutex<PresenceInner>>) {
@@ -436,13 +435,14 @@ fn note_failure(backoff: &mut Duration, last_attempt: &mut Option<Instant>) -> I
 enum Plan {
     Wait,
     DropPipe,
-    Publish { body: String, key: String, retry: bool },
+    Publish {
+        body: String,
+        key: String,
+        retry: bool,
+    },
 }
 
-fn matching_cover(
-    guard: &PresenceInner,
-    snapshot: Option<&PlayerStateSnapshot>,
-) -> Option<String> {
+fn matching_cover(guard: &PresenceInner, snapshot: Option<&PlayerStateSnapshot>) -> Option<String> {
     let path = snapshot?.current_file.as_deref()?;
     if guard.last_track_path.as_deref() == Some(path) {
         guard.last_cover_url.clone()
@@ -498,9 +498,7 @@ fn plan(inner: &Mutex<PresenceInner>, pipe_open: bool) -> Plan {
 
 fn clears_presence(snapshot: &PlayerStateSnapshot) -> bool {
     snapshot.current_file.is_none()
-        || (snapshot.state == PlaybackState::Stopped
-            && !snapshot.is_playing
-            && !snapshot.is_paused)
+        || (snapshot.state == PlaybackState::Stopped && !snapshot.is_playing && !snapshot.is_paused)
 }
 
 fn payload_for(
@@ -568,7 +566,10 @@ fn activity_message(payload: &ActivityPayload) -> String {
 }
 
 fn timeline(position: f64, duration: f64) -> Option<(i64, i64)> {
-    if !position.is_finite() || !duration.is_finite() || duration <= 0.0 || duration > 86_400.0 * 24.0
+    if !position.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+        || duration > 86_400.0 * 24.0
     {
         return None;
     }

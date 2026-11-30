@@ -58,6 +58,9 @@ struct Inner {
     shutdown_tx: Option<oneshot::Sender<()>>,
     static_dir: Option<PathBuf>,
     mount_player_api: bool,
+    /// Bumped on stop and on each spawn. A finished listener ignores itself
+    /// when this no longer matches, so it cannot clear the next server.
+    generation: u64,
 }
 
 /// Controllable HTTP server used by plugins.
@@ -92,6 +95,7 @@ impl HttpServer {
                 shutdown_tx: None,
                 static_dir: None,
                 mount_player_api: true,
+                generation: 0,
             }),
         })
     }
@@ -107,29 +111,30 @@ impl HttpServer {
         let static_dir = opts.static_dir.clone();
         let mount_player_api = opts.mount_player_api;
 
-        let (should_stop, should_start) = {
+        let (stop_first, should_start) = {
             let mut g = self.inner.lock();
             let same = g.enabled == enabled
                 && g.port == port
                 && g.static_dir == static_dir
                 && g.mount_player_api == mount_player_api;
-            let failed = enabled && !g.running && g.last_error.is_some();
-
-            if same && !failed {
+            let starting = g.shutdown_tx.is_some() && !g.running;
+            // A stopped listener is not "already applied". Skipping the bind
+            // left enabled set, running clear, and the badge stuck on Starting.
+            if keep_current_listener(same, g.running, starting) {
                 return build_status(&g);
             }
 
-            let was_active = g.running || g.shutdown_tx.is_some();
+            let stop_first = g.running || g.shutdown_tx.is_some();
             g.enabled = enabled;
             g.port = port;
             g.static_dir = static_dir.clone();
             g.mount_player_api = mount_player_api;
             g.last_error = None;
-            (was_active, enabled)
+            (stop_first, enabled)
         };
 
-        if should_stop {
-            self.stop();
+        if stop_first {
+            self.signal_shutdown();
             // Give the OS a moment to release the socket on Windows.
             std::thread::sleep(Duration::from_millis(80));
         }
@@ -152,7 +157,22 @@ impl HttpServer {
     pub fn stop(&self) {
         let tx = {
             let mut g = self.inner.lock();
+            g.enabled = false;
             g.running = false;
+            g.last_error = None;
+            g.generation = g.generation.wrapping_add(1);
+            g.shutdown_tx.take()
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
+    fn signal_shutdown(&self) {
+        let tx = {
+            let mut g = self.inner.lock();
+            g.running = false;
+            g.generation = g.generation.wrapping_add(1);
             g.shutdown_tx.take()
         };
         if let Some(tx) = tx {
@@ -162,15 +182,17 @@ impl HttpServer {
 
     fn spawn(self: &Arc<Self>, port: u16, static_dir: Option<PathBuf>, mount_player_api: bool) {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        {
+        let generation = {
             let mut g = self.inner.lock();
+            g.generation = g.generation.wrapping_add(1);
             g.port = port;
             g.static_dir = static_dir.clone();
             g.mount_player_api = mount_player_api;
             g.shutdown_tx = Some(shutdown_tx);
             g.running = false;
             g.last_error = None;
-        }
+            g.generation
+        };
 
         let server = Arc::clone(self);
         let controller = Arc::clone(&self.controller);
@@ -184,10 +206,11 @@ impl HttpServer {
                 {
                     Ok(rt) => rt,
                     Err(e) => {
-                        let mut g = server.inner.lock();
-                        g.running = false;
-                        g.shutdown_tx = None;
-                        g.last_error = Some(format!("Failed to start HTTP runtime: {e}"));
+                        finish_listener(
+                            &server,
+                            generation,
+                            Some(format!("Failed to start HTTP runtime: {e}")),
+                        );
                         return;
                     }
                 };
@@ -200,24 +223,32 @@ impl HttpServer {
                         mount_player_api,
                         shutdown_rx,
                         &server,
+                        generation,
                     )
                     .await
                     {
-                        Ok(()) => {
-                            let mut g = server.inner.lock();
-                            g.running = false;
-                            g.shutdown_tx = None;
-                        }
-                        Err(error) => {
-                            let mut g = server.inner.lock();
-                            g.running = false;
-                            g.shutdown_tx = None;
-                            g.last_error = Some(error);
-                        }
+                        Ok(()) => finish_listener(&server, generation, None),
+                        Err(error) => finish_listener(&server, generation, Some(error)),
                     }
                 });
             })
             .expect("spawn plugin HTTP thread");
+    }
+}
+
+fn keep_current_listener(same: bool, running: bool, starting: bool) -> bool {
+    same && (running || starting)
+}
+
+fn finish_listener(server: &HttpServer, generation: u64, error: Option<String>) {
+    let mut g = server.inner.lock();
+    if g.generation != generation {
+        return;
+    }
+    g.running = false;
+    g.shutdown_tx = None;
+    if g.enabled {
+        g.last_error = error;
     }
 }
 
@@ -253,6 +284,7 @@ async fn run_server(
     mount_player_api: bool,
     shutdown_rx: oneshot::Receiver<()>,
     server: &HttpServer,
+    generation: u64,
 ) -> Result<(), String> {
     let state = AppState { controller, port };
 
@@ -312,8 +344,10 @@ async fn run_server(
 
     {
         let mut g = server.inner.lock();
-        g.running = true;
-        g.last_error = None;
+        if g.generation == generation && g.enabled {
+            g.running = true;
+            g.last_error = None;
+        }
     }
 
     eprintln!(
@@ -1129,5 +1163,18 @@ impl From<String> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         (StatusCode::BAD_REQUEST, self.0).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_current_listener;
+
+    #[test]
+    fn a_stopped_listener_is_not_treated_as_already_running() {
+        assert!(keep_current_listener(true, true, false));
+        assert!(keep_current_listener(true, false, true));
+        assert!(!keep_current_listener(true, false, false));
+        assert!(!keep_current_listener(false, true, false));
     }
 }

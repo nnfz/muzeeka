@@ -96,9 +96,9 @@ pub fn forget_failed_prefix(prefix: &str) {
     let (path, entries) = {
         let mut guard = cache.lock();
         let before = guard.entries.len();
-        guard.entries.retain(|key, value| {
-            !(key.starts_with(prefix) && is_failed_marker(value))
-        });
+        guard
+            .entries
+            .retain(|key, value| !(key.starts_with(prefix) && is_failed_marker(value)));
         if guard.entries.len() == before {
             return;
         }

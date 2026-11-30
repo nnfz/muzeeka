@@ -964,10 +964,6 @@ impl WindowsWindowInner {
     }
 
     fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if self.state.is_fullscreen() {
-            return None;
-        }
-
         let callback = self.state.callbacks.hit_test_window_control.take();
         let drag_area = if let Some(mut callback) = callback {
             let area = callback();
@@ -990,8 +986,9 @@ impl WindowsWindowInner {
             None
         };
 
-        if !self.hide_title_bar {
-            // If the OS draws the title bar, we don't need to handle hit test messages.
+        if self.state.is_fullscreen() || !self.hide_title_bar {
+            // Fullscreen keeps caption dragging and the window buttons, and skips
+            // the resize edges. The OS title bar does not need those edges either.
             return drag_area;
         }
 

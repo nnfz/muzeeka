@@ -387,9 +387,9 @@ fn best_host(lines: &[LyricLine], backing: &[bool], index: usize) -> Option<usiz
         if !backing[index] {
             return None;
         }
-        let previous = (0..index).rev().find(|&candidate| {
-            !backing[candidate] && !lines[candidate].instrumental
-        })?;
+        let previous = (0..index)
+            .rev()
+            .find(|&candidate| !backing[candidate] && !lines[candidate].instrumental)?;
         let previous_end = lines[previous]
             .start_ms
             .saturating_add(lines[previous].duration_ms);
@@ -722,7 +722,11 @@ mod tests {
             <p begin="14s" end="16s" ttm:agent="v1">Next</p>
         </body></tt>"#;
         let lyrics = parse(ttml, 16_000).expect("parsed");
-        let sung: Vec<_> = lyrics.lines.iter().filter(|line| !line.instrumental).collect();
+        let sung: Vec<_> = lyrics
+            .lines
+            .iter()
+            .filter(|line| !line.instrumental)
+            .collect();
         assert_eq!(sung.len(), 2);
         assert_eq!(sung[0].words, "Lead line");
         assert_eq!(sung[0].parts.len(), 1);
@@ -783,7 +787,10 @@ mod tests {
             .find(|line| line.words.starts_with("Lead"))
             .expect("lead");
         assert_eq!(lead.parts.iter().filter(|part| !part.background).count(), 2);
-        assert!(lead.parts.iter().any(|part| part.background && part.words.contains("yeah")));
+        assert!(lead
+            .parts
+            .iter()
+            .any(|part| part.background && part.words.contains("yeah")));
     }
 
     #[test]
@@ -833,7 +840,11 @@ mod tests {
         </body></tt>"#;
         let lyrics = parse(ttml, 14_000).expect("parsed");
         assert_eq!(lyrics.sync, SyncType::Line);
-        let sung: Vec<_> = lyrics.lines.iter().filter(|line| !line.instrumental).collect();
+        let sung: Vec<_> = lyrics
+            .lines
+            .iter()
+            .filter(|line| !line.instrumental)
+            .collect();
         assert_eq!(sung.len(), 1);
         let lead = sung[0];
         assert_eq!(lead.words, "Lead");
@@ -880,10 +891,17 @@ mod tests {
             <p begin="14s" end="20s" ttm:role="x-bg">(oh oh)</p>
         </body></tt>"#;
         let lyrics = parse(ttml, 20_000).expect("parsed");
-        let sung: Vec<_> = lyrics.lines.iter().filter(|line| !line.instrumental).collect();
+        let sung: Vec<_> = lyrics
+            .lines
+            .iter()
+            .filter(|line| !line.instrumental)
+            .collect();
         assert_eq!(sung.len(), 1);
         assert_eq!(sung[0].words, "Lead line");
-        assert!(sung[0].parts.iter().any(|part| part.background && part.words.contains("oh")));
+        assert!(sung[0]
+            .parts
+            .iter()
+            .any(|part| part.background && part.words.contains("oh")));
         assert_eq!(sung[0].start_ms + sung[0].duration_ms, 20_000);
     }
 }

@@ -1,16 +1,4 @@
-pub const RICH_LEAD_MS: f64 = 150.0;
 pub const LINE_LEAD_MS: f64 = 115.0;
-
-const SWIPE_DURATION_RATIO: f32 = 1.6;
-const SWIPE_LEAD_RATIO: f32 = 0.1;
-const SWIPE_START_FROM: f32 = -0.2;
-const SWIPE_START_TO: f32 = 1.4;
-const SWIPE_END_FROM: f32 = -0.1;
-const SWIPE_END_TO: f32 = 1.5;
-pub const WORD_FADE: f32 = SWIPE_END_FROM - SWIPE_START_FROM;
-/// Soft edge of the letter mask, as a fraction of the whole word. Braccato sets
-/// `--mask-fade` so this matches the old 0.1-wide word gradient.
-const LETTER_FADE_RATIO: f32 = 0.1;
 
 const FADE_IN_MS: f32 = 330.0;
 const FADE_OUT_MS: f32 = 500.0;
@@ -23,25 +11,6 @@ pub const LINE_SCALE_MS: f64 = 166.0;
 
 const GLOW_DURATION_RATIO: f32 = 1.2;
 const GLOW_MIN_MS: f32 = 1200.0;
-
-const WOBBLE_MS: f32 = 1000.0;
-const WOBBLE_PEAK: f32 = 0.125;
-const WOBBLE_SETTLE: f32 = 0.75;
-const WOBBLE_SHIFT_EM: f32 = 0.05;
-
-/// How early a letter starts to open, before its own wave.
-pub const LETTER_PRE_ROLL_MS: f32 = 500.0;
-/// Brightest the pre-roll mask gets. The sung swipe replaces it after that.
-pub const LETTER_PRE_ROLL_PEAK: f32 = 0.3;
-
-const WAVE_MS: f32 = 900.0;
-const WAVE_CREST: f32 = 0.4;
-const WAVE_RISE_EM: f32 = 0.05;
-const WAVE_SETTLE_EM: f32 = 0.02;
-
-/// A syllable held longer than this blooms and each letter swells as it is sung.
-pub const LONG_WORD_MS: f32 = 1500.0;
-pub const EMPHASIS_SCALE: f32 = 1.11;
 
 /// Seconds the scroll clock runs ahead of the sung word, so the line is in
 /// place before the voice reaches it.
@@ -61,8 +30,6 @@ pub const SCROLL_EASE: Bezier = Bezier(0.86, 0.0, 0.2, 1.0);
 pub struct Bezier(f32, f32, f32, f32);
 
 pub const EASE: Bezier = Bezier(0.25, 0.1, 0.25, 1.0);
-pub const EASE_IN_OUT: Bezier = Bezier(0.42, 0.0, 0.58, 1.0);
-pub const EASE_OUT: Bezier = Bezier(0.0, 0.0, 0.58, 1.0);
 
 impl Bezier {
     pub fn at(self, t: f32) -> f32 {
@@ -90,59 +57,6 @@ impl Bezier {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Lit {
-    pub edge: f32,
-    pub fade: f32,
-}
-
-impl Lit {
-    pub const FULL: Lit = Lit {
-        edge: 1.0,
-        fade: WORD_FADE,
-    };
-
-    pub fn at(self, x: f32) -> f32 {
-        ((self.edge + self.fade - x) / self.fade).clamp(0.0, 1.0)
-    }
-
-    pub fn dark(self) -> bool {
-        self.edge + self.fade <= 0.0
-    }
-
-    pub fn full(self) -> bool {
-        self.edge >= 1.0
-    }
-
-    pub fn amount(self) -> f32 {
-        (self.edge + self.fade * 0.5).clamp(0.0, 1.0)
-    }
-}
-
-pub fn swipe_start(since_ms: f32, duration_ms: f32) -> f32 {
-    let swipe = duration_ms * SWIPE_DURATION_RATIO;
-    if swipe <= 0.0 {
-        return SWIPE_START_TO;
-    }
-    let t = ((since_ms + duration_ms * SWIPE_LEAD_RATIO) / swipe).clamp(0.0, 1.0);
-    SWIPE_START_FROM + (SWIPE_START_TO - SWIPE_START_FROM) * t
-}
-
-pub fn word_lit(start: f32) -> Lit {
-    Lit {
-        edge: start,
-        fade: WORD_FADE,
-    }
-}
-
-pub fn letter_lit(start: f32, index: usize, count: usize) -> Lit {
-    let n = count.max(1) as f32;
-    Lit {
-        edge: start * n - index as f32,
-        fade: LETTER_FADE_RATIO * n,
-    }
-}
-
 pub fn line_synced_fade(since_ms: f32) -> f32 {
     EASE.at(since_ms / FADE_IN_MS)
 }
@@ -159,155 +73,12 @@ pub fn glow(since_ms: f32, duration_ms: f32) -> f32 {
     1.0 - EASE.at(since_ms / dur)
 }
 
-pub fn wobble(since_ms: f32) -> f32 {
-    if since_ms < 0.0 {
-        return 0.0;
-    }
-    let p = EASE.at(since_ms / WOBBLE_MS);
-    let k = if p < WOBBLE_PEAK {
-        p / WOBBLE_PEAK
-    } else if p < WOBBLE_SETTLE {
-        1.0 - EASE_IN_OUT.at((p - WOBBLE_PEAK) / (WOBBLE_SETTLE - WOBBLE_PEAK))
-    } else {
-        0.0
-    };
-    WOBBLE_SHIFT_EM * k
-}
-
-/// 0 before the pre-roll, then up to [`LETTER_PRE_ROLL_PEAK`] at `wave_delay_ms`.
-/// `since_ms` is the time since the word started, not since the letter's wave.
-pub fn pre_roll_lit(since_ms: f32, wave_delay_ms: f32) -> f32 {
-    let since_pre = since_ms - wave_delay_ms + LETTER_PRE_ROLL_MS;
-    if since_pre < 0.0 {
-        return 0.0;
-    }
-    (since_pre / LETTER_PRE_ROLL_MS).clamp(0.0, 1.0) * LETTER_PRE_ROLL_PEAK
-}
-
-/// Mask edge while a letter is warming up. The left of the glyph reaches
-/// `opened` (at most [`LETTER_PRE_ROLL_PEAK`]). The real swipe wins once it is
-/// ahead, so the hint does not snap off when the wave starts.
-pub fn pre_roll_edge(real: Lit, opened: f32) -> f32 {
-    if opened <= 0.001 || real.fade <= 0.001 {
-        return real.edge;
-    }
-    let hint = real.fade * (opened.clamp(0.0, LETTER_PRE_ROLL_PEAK) - 1.0);
-    real.edge.max(hint)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Wave {
-    pub delay_ms: f32,
-    pub duration_ms: f32,
-}
-
-pub fn letter_waves(count: usize, duration_ms: f32) -> Vec<Wave> {
-    let swipe = duration_ms * SWIPE_DURATION_RATIO;
-    let lead = duration_ms * SWIPE_LEAD_RATIO;
-    let rise = WAVE_MS * WAVE_CREST;
-    let n = count.max(1) as f32;
-    (0..count)
-        .map(|index| {
-            if swipe <= 0.0 {
-                return Wave {
-                    delay_ms: duration_ms * index as f32 / n,
-                    duration_ms: WAVE_MS,
-                };
-            }
-            let begin = (swipe * (index as f32 / n - SWIPE_END_FROM)
-                / (SWIPE_END_TO - SWIPE_END_FROM))
-                .clamp(0.0, swipe);
-            let finish = (swipe * ((index + 1) as f32 / n - SWIPE_START_FROM)
-                / (SWIPE_START_TO - SWIPE_START_FROM))
-                .clamp(0.0, swipe);
-            let window = (finish - begin).max(1.0);
-            let touched = begin - lead;
-            let lit = touched + window;
-            if lit - rise > touched {
-                Wave {
-                    delay_ms: touched,
-                    duration_ms: window / WAVE_CREST,
-                }
-            } else {
-                Wave {
-                    delay_ms: lit - rise,
-                    duration_ms: WAVE_MS,
-                }
-            }
-        })
-        .collect()
-}
-
-fn wave_progress(since_ms: f32, wave: Wave) -> Option<f32> {
-    let local = since_ms - wave.delay_ms;
-    if local < 0.0 {
-        return None;
-    }
-    Some((local / wave.duration_ms.max(1.0)).min(1.0))
-}
-
-pub fn float(since_ms: f32, wave: Wave) -> f32 {
-    let Some(p) = wave_progress(since_ms, wave) else {
-        return 0.0;
-    };
-    if p < WAVE_CREST {
-        WAVE_RISE_EM * EASE_IN_OUT.at(p / WAVE_CREST)
-    } else {
-        let e = EASE_OUT.at((p - WAVE_CREST) / (1.0 - WAVE_CREST));
-        WAVE_RISE_EM + (WAVE_SETTLE_EM - WAVE_RISE_EM) * e
-    }
-}
-
-/// Scale of one letter in a held word. It reaches [`EMPHASIS_SCALE`] as the
-/// swipe finishes lighting that letter, then settles back to 1.
-pub fn emphasis(since_ms: f32, wave: Wave) -> f32 {
-    let Some(p) = wave_progress(since_ms, wave) else {
-        return 1.0;
-    };
-    let k = if p < WAVE_CREST {
-        EASE_IN_OUT.at(p / WAVE_CREST)
-    } else {
-        1.0 - EASE_OUT.at((p - WAVE_CREST) / (1.0 - WAVE_CREST))
-    };
-    1.0 + (EMPHASIS_SCALE - 1.0) * k
-}
-
-/// 0 before a letter's wave, 1 at the crest, 0 once the wave has finished.
-/// The halo uses this. [`glow`] fades for much longer and is not painted.
-pub fn wave_glow(since_ms: f32, wave: Wave) -> f32 {
-    let Some(p) = wave_progress(since_ms, wave) else {
-        return 0.0;
-    };
-    if p >= 1.0 {
-        return 0.0;
-    }
-    if p < WAVE_CREST {
-        EASE_IN_OUT.at(p / WAVE_CREST)
-    } else {
-        1.0 - EASE_OUT.at((p - WAVE_CREST) / (1.0 - WAVE_CREST))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LineMotion {
     pub highlight: f32,
     pub presence: f32,
     pub past: bool,
     pub still: bool,
-}
-
-/// Paint scale of one line. It grows to 1 as the line starts and settles back
-/// after it ends. Layout stays at full size; only the paint uses this.
-pub fn line_scale(now_ms: f64, start_ms: f64, end_ms: f64) -> f32 {
-    if now_ms < start_ms {
-        return LINE_REST_SCALE;
-    }
-    if now_ms < end_ms {
-        let t = ((now_ms - start_ms) / LINE_SCALE_MS).clamp(0.0, 1.0) as f32;
-        return LINE_REST_SCALE + (1.0 - LINE_REST_SCALE) * EASE.at(t);
-    }
-    let t = ((now_ms - end_ms) / LINE_SCALE_MS).clamp(0.0, 1.0) as f32;
-    1.0 + (LINE_REST_SCALE - 1.0) * EASE.at(t)
 }
 
 pub fn line_motion(start_ms: f64, end_ms: f64, now_ms: f64) -> LineMotion {
@@ -538,96 +309,6 @@ pub fn plan_scroll(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ease_matches_css_endpoints_and_midpoint() {
-        assert_eq!(EASE.at(0.0), 0.0);
-        assert_eq!(EASE.at(1.0), 1.0);
-        assert!((EASE.at(0.5) - 0.8024).abs() < 0.002);
-        assert!((EASE_IN_OUT.at(0.5) - 0.5).abs() < 0.002);
-    }
-
-    #[test]
-    fn swipe_covers_the_word_after_its_duration() {
-        let lit = word_lit(swipe_start(-100.0, 1000.0));
-        assert!(lit.dark());
-        assert!(word_lit(swipe_start(0.0, 1000.0)).at(0.0) < 0.5);
-        assert!(word_lit(swipe_start(1100.0, 1000.0)).full());
-    }
-
-    #[test]
-    fn letters_light_in_order() {
-        let start = swipe_start(500.0, 1000.0);
-        let first = letter_lit(start, 0, 4);
-        let last = letter_lit(start, 3, 4);
-        assert!(first.amount() > last.amount());
-        assert!((first.fade - 0.4).abs() < 1e-4);
-        assert!(letter_lit(swipe_start(2000.0, 1000.0), 3, 4).full());
-    }
-
-    #[test]
-    fn waves_follow_the_swipe() {
-        let waves = letter_waves(5, 2000.0);
-        assert!(waves
-            .windows(2)
-            .all(|pair| pair[0].delay_ms < pair[1].delay_ms));
-        assert_eq!(float(waves[0].delay_ms - 1.0, waves[0]), 0.0);
-        assert!((float(10_000.0, waves[0]) - WAVE_SETTLE_EM).abs() < 1e-4);
-        let crest = waves[0].delay_ms + waves[0].duration_ms * WAVE_CREST;
-        assert!((emphasis(crest, waves[0]) - EMPHASIS_SCALE).abs() < 0.02);
-        assert_eq!(emphasis(waves[0].delay_ms - 1.0, waves[0]), 1.0);
-        assert!((emphasis(waves[0].delay_ms + waves[0].duration_ms, waves[0]) - 1.0).abs() < 0.02);
-    }
-
-    #[test]
-    fn glow_and_wobble_end() {
-        assert_eq!(glow(-1.0, 500.0), 0.0);
-        assert!((glow(0.0, 500.0) - 1.0).abs() < 1e-4);
-        assert!(glow(600.0, 500.0) < 0.5);
-        assert!(glow(600.0, 500.0) > 0.05);
-        assert_eq!(glow(1300.0, 500.0), 0.0);
-        assert_eq!(wobble(-1.0), 0.0);
-        assert!(wobble(60.0) > 0.0);
-        assert_eq!(wobble(1000.0), 0.0);
-    }
-
-    #[test]
-    fn a_letter_opens_a_little_before_its_wave() {
-        assert_eq!(pre_roll_lit(-600.0, 0.0), 0.0);
-        assert!((pre_roll_lit(-250.0, 0.0) - 0.15).abs() < 1e-4);
-        assert!((pre_roll_lit(0.0, 0.0) - LETTER_PRE_ROLL_PEAK).abs() < 1e-4);
-        // 100ms into a word whose letter waits until 400ms: 200ms of the 500ms hint.
-        assert!((pre_roll_lit(100.0, 400.0) - 0.12).abs() < 1e-4);
-        let dark = letter_lit(-0.2, 0, 4);
-        let hinted = pre_roll_edge(dark, LETTER_PRE_ROLL_PEAK);
-        assert!(hinted > dark.edge);
-        let warm = Lit {
-            edge: hinted,
-            fade: dark.fade,
-        };
-        assert!((warm.at(0.0) - LETTER_PRE_ROLL_PEAK).abs() < 1e-3);
-        assert_eq!(
-            pre_roll_edge(Lit::FULL, LETTER_PRE_ROLL_PEAK),
-            Lit::FULL.edge
-        );
-        assert_eq!(pre_roll_edge(dark, 0.0), dark.edge);
-    }
-
-    #[test]
-    fn the_halo_peaks_inside_the_wave_and_then_goes_out() {
-        let wave = Wave {
-            delay_ms: 100.0,
-            duration_ms: 900.0,
-        };
-        assert_eq!(wave_glow(0.0, wave), 0.0);
-        let crest = wave.delay_ms + wave.duration_ms * WAVE_CREST;
-        assert!(wave_glow(crest, wave) > 0.9);
-        assert_eq!(wave_glow(wave.delay_ms + wave.duration_ms, wave), 0.0);
-        assert_eq!(
-            wave_glow(wave.delay_ms + wave.duration_ms + 500.0, wave),
-            0.0
-        );
-    }
 
     #[test]
     fn the_sung_line_grows_and_the_finished_one_settles() {

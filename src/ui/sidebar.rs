@@ -111,7 +111,7 @@ impl MainWindow {
                     .with_spring(
                         "new-playlist-hover",
                         Self::smooth_spring(self.hovered_ui.as_deref() == Some("new-playlist")),
-                        |button, phase| button.bg(theme::accent_soft().opacity(phase.0)),
+                        |button, phase| button.bg(theme::hover().opacity(phase.0)),
                     ),
             )
     }
@@ -959,8 +959,8 @@ impl MainWindow {
     }
 }
 
-pub(crate) const PLAYLIST_LIST_PAD_TOP: f32 = 4.;
-const PLAYLIST_LIST_PAD_BOTTOM: f32 = 8.;
+pub(crate) const PLAYLIST_LIST_PAD_TOP: f32 = 6.;
+const PLAYLIST_LIST_PAD_BOTTOM: f32 = 6.;
 
 pub(crate) fn playlist_slot_h(density: PlaylistDensity) -> f32 {
     match density {

@@ -1589,7 +1589,7 @@ impl MainWindow {
             self.bind_menu(
                 "track-find",
                 crate::ui::menu::Tone::Normal,
-                "Найти на диске",
+                "Find on drive",
                 cx,
                 move |this, window, cx| {
                     if let Err(error) = crate::ui::menu::reveal_on_disk(&path) {
@@ -1617,7 +1617,7 @@ impl MainWindow {
                 } else {
                     crate::ui::menu::Tone::Normal
                 },
-                "Добавить в плейлист ›",
+                "Add to playlist ›",
                 cx,
                 move |this, _, cx| {
                     this.submenu_scroll.set_offset(point(px(0.), px(0.)));
