@@ -59,6 +59,8 @@ pub struct MainWindow {
     pub(crate) press_at: Option<gpui::Point<Pixels>>,
     pub(crate) item_drag: Option<crate::ui::item_drag::ItemDrag>,
     pub(crate) track_scroll: UniformListScrollHandle,
+    scroll_saved_y: f32,
+    scroll_saved_at: Instant,
     pub(crate) sidebar_scroll: UniformListScrollHandle,
     pub(crate) search_scroll: UniformListScrollHandle,
     menu_scroll: ScrollHandle,
@@ -337,6 +339,18 @@ impl MainWindow {
     pub fn new(use_ui_font: bool, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|_| Session::open());
         crate::ui::plugins::attach(session.clone(), cx);
+        let initial_scroll = {
+            let session = session.read(cx);
+            session.saved_scroll(&session.view)
+        };
+        let track_scroll = UniformListScrollHandle::new();
+        if let Some(y) = initial_scroll {
+            track_scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.), px(y)));
+        }
         let focus = cx.focus_handle();
         let rename_field = cx.new(|cx| {
             TextField::new(cx, "Playlist name", |_, _, _| {}, |_, _| {})
@@ -438,7 +452,7 @@ impl MainWindow {
             properties: HashMap::new(),
             accent_source: None,
             accent_epoch: 0,
-            revealed_current: false,
+            revealed_current: initial_scroll.is_some(),
             progress_bounds: Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.))),
             volume_bounds: Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.))),
             drag: None,
@@ -451,7 +465,9 @@ impl MainWindow {
             armed_ui: None,
             press_at: None,
             item_drag: None,
-            track_scroll: UniformListScrollHandle::new(),
+            track_scroll,
+            scroll_saved_y: initial_scroll.unwrap_or(0.),
+            scroll_saved_at: Instant::now(),
             sidebar_scroll: UniformListScrollHandle::new(),
             search_scroll: UniformListScrollHandle::new(),
             menu_scroll: ScrollHandle::new(),
@@ -990,6 +1006,7 @@ impl Render for MainWindow {
         self.tick_playlist_autoscroll(window);
         self.reveal_current(cx);
         self.reveal_queued(cx);
+        self.persist_scroll(window, cx);
         self.pump_found_flash(window, cx.reduce_motion());
         self.warm_scrollbars(window, cx);
         self.sync_accent(cx);
@@ -1038,18 +1055,32 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::volume_up))
             .on_action(cx.listener(Self::volume_down))
             .on_action(cx.listener(Self::rename_open_playlist))
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if !event.dragging() {
-                    return;
+            .on_mouse_move_all({
+                // The fullscreen chrome occludes this root, so a hover-gated
+                // move never sees the slider. Follow a gesture that is already
+                // down, including a non-client move that reports no button.
+                let view = cx.entity();
+                move |event: &gpui::MouseMoveEvent, phase, _: &gpui::Hitbox, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        let gesture = this.album_resize.is_some()
+                            || this.bar_drag.is_some()
+                            || this.drag.is_some();
+                        if !gesture {
+                            return;
+                        }
+                        if this.album_resize.is_some() {
+                            this.resize_album(event.position.x, cx);
+                        } else if this.bar_drag.is_some() {
+                            this.drag_bar(event.position.y, cx);
+                        } else {
+                            this.drag_to(event.position.x, cx);
+                        }
+                    });
                 }
-                if this.album_resize.is_some() {
-                    this.resize_album(event.position.x, cx);
-                } else if this.bar_drag.is_some() {
-                    this.drag_bar(event.position.y, cx);
-                } else {
-                    this.drag_to(event.position.x, cx);
-                }
-            }))
+            })
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "f11" {
                     window.toggle_fullscreen();
@@ -1078,19 +1109,27 @@ impl Render for MainWindow {
                     }
                 },
             ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    let changed = this.release_pointer_gesture();
-                    let leftover = this.item_drag.take().is_some();
-                    if leftover {
-                        this.set_reorder_gap(None);
+            .on_mouse_up_all({
+                // Same occlusion: a release over the chrome never hovered the
+                // root, so the press scale and the slider drag stayed latched.
+                // Bubble runs after the control that owns the click.
+                let view = cx.entity();
+                move |event: &gpui::MouseUpEvent, phase, _: &gpui::Hitbox, _, cx| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
                     }
-                    if changed || leftover {
-                        cx.notify();
-                    }
-                }),
-            )
+                    view.update(cx, |this, cx| {
+                        let changed = this.release_pointer_gesture();
+                        let leftover = this.item_drag.take().is_some();
+                        if leftover {
+                            this.set_reorder_gap(None);
+                        }
+                        if changed || leftover {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
                     this.note_file_drag(event, cx);
@@ -1207,6 +1246,56 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Stores the track list scroll of the view being left and restores the one
+    /// remembered for the view being opened (the top for a view not seen yet).
+    pub(crate) fn swap_view_scroll(
+        &mut self,
+        from: &crate::ui::session::LibraryView,
+        to: &crate::ui::session::LibraryView,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to {
+            return;
+        }
+        let handle = self.track_scroll.0.borrow().base_handle.clone();
+        let leaving = handle.offset().y.as_f32();
+        let y = self.session.update(cx, |session, _| {
+            session.remember_scroll(from, leaving);
+            session.saved_scroll(to).unwrap_or(0.)
+        });
+        handle.set_offset(point(px(0.), px(y)));
+        self.track_ease.snap(y);
+        self.scroll_saved_y = y;
+        self.scroll_saved_at = Instant::now();
+    }
+
+    /// Writes the track list scroll of the open view to the library, at most
+    /// every 300 ms, so the position survives a restart.
+    fn persist_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (laid_out, y) = {
+            let state = self.track_scroll.0.borrow();
+            (
+                state.base_handle.bounds().size.height > px(1.),
+                state.base_handle.offset().y.as_f32(),
+            )
+        };
+        if !laid_out || y == self.scroll_saved_y {
+            return;
+        }
+        if self.scroll_saved_at.elapsed() < Duration::from_millis(300) {
+            let entity = cx.entity().clone();
+            window.on_next_frame(move |_window, cx| {
+                entity.update(cx, |_this, cx| cx.notify());
+            });
+            return;
+        }
+        self.scroll_saved_y = y;
+        self.scroll_saved_at = Instant::now();
+        let view = self.session.read(cx).view.clone();
+        self.session
+            .update(cx, |session, _| session.remember_scroll(&view, y));
+    }
+
     pub(crate) fn reveal_in_playlist(
         &mut self,
         id: TrackId,
@@ -1214,6 +1303,8 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.session.read(cx).view.clone();
+        self.swap_view_scroll(&previous, &view, cx);
         self.session.update(cx, |session, cx| {
             session.view = view;
             cx.notify();

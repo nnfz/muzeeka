@@ -951,6 +951,8 @@ impl MainWindow {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        let previous = self.session.read(cx).view.clone();
+        self.swap_view_scroll(&previous, &view, cx);
         self.session.update(cx, |session, cx| {
             session.view = view;
             cx.notify();

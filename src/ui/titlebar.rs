@@ -1,6 +1,6 @@
 use gpui::{
-    div, px, AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Styled, Window, WindowControlArea,
+    div, px, AnyElement, ColorExt, Context, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Styled, Window, WindowControlArea,
 };
 
 use crate::ui::icons::{self, icon};
@@ -56,7 +56,18 @@ impl MainWindow {
             .rounded_md()
             .cursor_pointer()
             .child(icon(icons::OPTIONS, theme::text_secondary(), px(16.)))
-            .hover_style(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .hover_style({
+                let glass = self.fullscreen.is_open();
+                move |style| {
+                    style
+                        .bg(if glass {
+                            theme::white().opacity(0.16)
+                        } else {
+                            theme::hover()
+                        })
+                        .text_color(theme::text())
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -135,11 +146,20 @@ impl MainWindow {
             .rounded_md()
             .cursor_pointer()
             .child(icon(glyph, theme::text_secondary(), px(10.)))
-            .hover_style(move |style| {
-                if close {
-                    style.bg(theme::danger()).text_color(theme::white())
-                } else {
-                    style.bg(theme::hover()).text_color(theme::text())
+            .hover_style({
+                let glass = self.fullscreen.is_open();
+                move |style| {
+                    if close {
+                        style.bg(theme::danger()).text_color(theme::white())
+                    } else {
+                        style
+                            .bg(if glass {
+                                theme::white().opacity(0.16)
+                            } else {
+                                theme::hover()
+                            })
+                            .text_color(theme::text())
+                    }
                 }
             })
     }

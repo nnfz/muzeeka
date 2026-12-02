@@ -63,6 +63,8 @@ pub(crate) struct Fullscreen {
     drift_at: Instant,
     full_covers: HashMap<PathBuf, PathBuf>,
     groups: GroupCache,
+    /// Frames left to lay out off-screen rows in full instead of as placeholders.
+    full_frames: u8,
     scale_track: Option<TrackId>,
     scales: Vec<ScaleAnim>,
 }
@@ -117,6 +119,7 @@ impl Fullscreen {
             drift_at: now,
             full_covers: HashMap::new(),
             groups: GroupCache::default(),
+            full_frames: 3,
             scale_track: None,
             scales: Vec::new(),
         }
@@ -551,6 +554,20 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Group opacity only while it is actually partial. GPUI composites any
+/// `opacity` below 1 through a full-viewport offscreen pass, including 0, so a
+/// resting element is either painted plainly or not painted at all.
+fn group_alpha<E: Styled>(el: E, alpha: f32) -> E {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha >= 0.999 {
+        el
+    } else if alpha <= 0.001 {
+        el.invisible()
+    } else {
+        el.opacity(alpha)
+    }
+}
+
 fn white_a(a: f32) -> Hsla {
     gpui::hsla(0., 0., 1., a)
 }
@@ -594,6 +611,9 @@ struct LineView {
     now_ms: f64,
     base: f32,
     detailed: bool,
+    /// Multiplied into the text color. An element `opacity` below 1 costs a
+    /// full-viewport offscreen pass in GPUI, so fades are painted as ink alpha.
+    alpha: f32,
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -693,7 +713,7 @@ fn group_element(group: &Group, view: LineView, font: f32, pull_next: bool) -> A
         view.base
     };
     div()
-        .text_color(white_a(ink))
+        .text_color(white_a(ink * view.alpha))
         .whitespace_nowrap()
         .when(pull_next, |el| el.mr(px(font * -WORD_SPACE_EM)))
         .child(text)
@@ -816,30 +836,101 @@ fn measure_rows(
     pack_rows(&widths, &gap_before, max_w)
 }
 
-/// The row keeps its full-size box. A smaller copy is painted from the line's
-/// origin, the way `transform: scale(0.95)` does, so the scroll measure holds still.
-fn resting_scale(full: AnyElement, small: AnyElement, align: Align, size: f32) -> AnyElement {
-    div()
-        .relative()
-        .w_full()
-        .child(div().w_full().opacity(0.).child(full))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .text_size(px(size))
-                .line_height(px(size * LINE_HEIGHT))
-                .when(matches!(align, Align::Start), |row| row.justify_start())
-                .when(matches!(align, Align::End), |row| row.justify_end())
-                .when(matches!(align, Align::Center), |row| row.justify_center())
-                .child(small),
-        )
-        .into_any_element()
+/// Where a scaled line shrinks toward: its aligned edge, at mid height.
+fn scale_anchor(bounds: gpui::Bounds<gpui::Pixels>, align: Align) -> (f32, f32) {
+    let left = bounds.origin.x.as_f32();
+    let width = bounds.size.width.as_f32();
+    let x = match align {
+        Align::Start => left,
+        Align::Center => left + width * 0.5,
+        Align::End => left + width,
+    };
+    (
+        x,
+        bounds.origin.y.as_f32() + bounds.size.height.as_f32() * 0.5,
+    )
+}
+
+/// Paints the child's text scaled on the GPU, the way `transform: scale()` does.
+/// Layout and hit testing keep the full-size box, and the glyphs keep the one
+/// size they were rasterized at, so an animated scale never reshapes text,
+/// never re-rasterizes it and moves in sub-pixel steps.
+struct GlyphScale {
+    child: AnyElement,
+    scale: f32,
+    align: Align,
+}
+
+fn glyph_scale(child: AnyElement, scale: f32, align: Align) -> GlyphScale {
+    GlyphScale {
+        child,
+        scale,
+        align,
+    }
+}
+
+impl IntoElement for GlyphScale {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for GlyphScale {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _layout: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let factor = window.scale_factor();
+        let (x, y) = scale_anchor(bounds, self.align);
+        let (x, y) = (x * factor, y * factor);
+        let transform = gpui::TransformationMatrix::unit()
+            .translate(point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)))
+            .scale(gpui::size(self.scale, self.scale))
+            .translate(point(gpui::ScaledPixels(-x), gpui::ScaledPixels(-y)));
+        let child = &mut self.child;
+        window.with_glyph_transform(transform, |window| child.paint(window, cx));
+    }
 }
 
 fn text_block(
@@ -866,6 +957,14 @@ fn lyric_line(
     align: Align,
 ) -> AnyElement {
     let back_font = font * BACKGROUND_SCALE;
+    let back_view = if main.is_empty() {
+        view
+    } else {
+        LineView {
+            alpha: view.alpha * BACKGROUND_OPACITY,
+            ..view
+        }
+    };
     div()
         .w_full()
         .flex()
@@ -880,10 +979,8 @@ fn lyric_line(
         })
         .when(!back.is_empty(), |column| {
             column.child(
-                text_block(back, back_rows, view, back_font, align)
-                    .when(!main.is_empty(), |row| {
-                        row.mt(px(font * 0.1)).opacity(BACKGROUND_OPACITY)
-                    })
+                text_block(back, back_rows, back_view, back_font, align)
+                    .when(!main.is_empty(), |row| row.mt(px(font * 0.1)))
                     .text_size(px(back_font))
                     .line_height(px(back_font * LINE_HEIGHT))
                     .font_weight(gpui::FontWeight::MEDIUM),
@@ -916,25 +1013,52 @@ fn pause_factor(phase: f32) -> f32 {
     0.88 + 0.12 * phase.clamp(0.0, 1.0)
 }
 
-fn break_dots(progress: f32, phase: f32, font: f32, pulse: f32) -> AnyElement {
+/// The break dots keep a full-size layout box and are drawn as vector circles at
+/// fractional sizes. Rounded quads snap to whole device pixels, so a dot drawn
+/// as a quad grew in visible one-pixel steps.
+fn break_dots(
+    progress: f32,
+    phase: f32,
+    font: f32,
+    pulse: f32,
+    fade: f32,
+    scale: f32,
+    align: Align,
+) -> AnyElement {
     let dot = font * 0.32;
-    let dots = (0..3).map(|k| {
+    let gap = dot * 0.7;
+    let alphas: [f32; 3] = std::array::from_fn(|k| {
         let lit = (progress * 3.0 - k as f32).clamp(0.0, 1.0);
         let on = 0.25 + 0.75 * lit;
-        let alpha = (0.25 + (on - 0.25) * phase) * (1.0 - (1.0 - pulse) * phase);
-        div()
-            .size(px(dot))
-            .rounded_full()
-            .bg(white_a(alpha))
-            .into_any_element()
+        (0.25 + (on - 0.25) * phase) * (1.0 - (1.0 - pulse) * phase) * fade
     });
-    div()
-        .h(px(font * 1.15))
-        .flex()
-        .items_center()
-        .gap(px(dot * 0.7))
-        .children(dots)
-        .into_any_element()
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (ax, ay) = scale_anchor(bounds, align);
+            let radius = dot * 0.5 * scale;
+            for (k, alpha) in alphas.into_iter().enumerate() {
+                if alpha <= 0.002 || radius <= 0.0 {
+                    continue;
+                }
+                let cx = bounds.origin.x.as_f32() + dot * 0.5 + k as f32 * (dot + gap);
+                let cx = ax + (cx - ax) * scale;
+                let cy = ay;
+                let mut path = gpui::PathBuilder::fill();
+                path.move_to(point(px(cx + radius), px(cy)));
+                let radii = point(px(radius), px(radius));
+                path.arc_to(radii, px(0.), false, true, point(px(cx - radius), px(cy)));
+                path.arc_to(radii, px(0.), false, true, point(px(cx + radius), px(cy)));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, white_a(alpha));
+                }
+            }
+        },
+    )
+    .w(px(dot * 3.0 + gap * 2.0))
+    .h(px(font * 1.15))
+    .into_any_element()
 }
 
 impl MainWindow {
@@ -1300,7 +1424,7 @@ impl MainWindow {
                                 .h(px(area_h))
                                 .left(px(vw * 0.5 + PANEL_SLIDE_PX * (1.0 - p)))
                                 .w(px((vw * 0.5 - 56.).max(200.)))
-                                .opacity(shown)
+                                .map(|el| group_alpha(el, shown))
                                 .child(panel),
                         )
                     })
@@ -1329,7 +1453,7 @@ impl MainWindow {
             .with_spring(
                 "fs-top-chrome",
                 Self::smooth_spring(chrome_on),
-                |el, phase| el.opacity(phase.0.clamp(0.0, 1.0)),
+                |el, phase| group_alpha(el, phase.0),
             );
 
         let bottom = div()
@@ -1349,7 +1473,6 @@ impl MainWindow {
                 this.fullscreen.chrome_hover = *over;
                 cx.notify();
             }))
-            .child(progress_el)
             .child(
                 div()
                     .flex()
@@ -1358,10 +1481,11 @@ impl MainWindow {
                     .child(controls)
                     .child(volume_el),
             )
+            .child(progress_el)
             .with_spring(
                 "fs-bottom-chrome",
                 Self::smooth_spring(chrome_on),
-                |el, phase| el.opacity(phase.0.clamp(0.0, 1.0)),
+                |el, phase| group_alpha(el, phase.0),
             );
 
         Some(
@@ -1495,15 +1619,14 @@ impl MainWindow {
                 "fs-cover-pause",
                 SpringAnimation::new(SpringConfig::new(170.0, 22.0, 1.0)).to(playing),
                 move |card, phase| {
-                    let s = (pause_factor(phase.0) * 50.0).round() / 50.0;
-                    let box_size = (size * s).round();
-                    let radius = (12. * s).round();
-                    let title_px = (26. * s).round();
-                    let title_lh = (32. * s).round();
-                    let artist_px = (16. * s).round();
-                    let artist_lh = (22. * s).round();
-                    let gap = (12. * s).round();
-                    let top = (22. * s).round();
+                    // Only the artwork and its shadow scale. Text keeps one font size,
+                    // since every new size reshapes the glyphs and moves the ellipsis,
+                    // and it rides the artwork's bottom edge. The card keeps its
+                    // full-size layout box, so the column around it holds still.
+                    let s = pause_factor(phase.0);
+                    let box_size = size * s;
+                    let inset = (size - box_size) * 0.5;
+                    let radius = 12. * s;
                     let picture = match &full {
                         Some(path) => img(path.clone())
                             .size(px(box_size))
@@ -1515,32 +1638,41 @@ impl MainWindow {
                     card.flex()
                         .flex_col()
                         .items_center()
-                        .w(px(box_size))
+                        .w(px(size))
                         .child(
                             div()
-                                .id("fs-cover")
-                                .size(px(box_size))
+                                .size(px(size))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .rounded(px(radius))
-                                .shadow(vec![BoxShadow {
-                                    color: black_a(0.45).into(),
-                                    offset: point(px(0.), px(18. * s)),
-                                    blur_radius: px(48. * s),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
-                                .on_mouse_down(MouseButton::Right, on_cover_menu)
-                                .child(picture),
+                                .child(
+                                    div()
+                                        .id("fs-cover")
+                                        .size(px(box_size))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(radius))
+                                        .shadow(vec![BoxShadow {
+                                            color: black_a(0.45).into(),
+                                            offset: point(px(0.), px(18. * s)),
+                                            blur_radius: px(48. * s),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                        .on_mouse_down(MouseButton::Right, on_cover_menu)
+                                        .child(picture),
+                                ),
                         )
                         .child(
                             div()
+                                .relative()
+                                .top(px(-inset))
                                 .w(px(box_size))
-                                .mt(px(top))
+                                .mt(px(22.))
                                 .flex()
                                 .items_center()
-                                .gap(px(gap))
+                                .gap(px(12.))
                                 .child(
                                     div()
                                         .flex()
@@ -1550,8 +1682,8 @@ impl MainWindow {
                                         .on_mouse_down(MouseButton::Right, on_meta_menu)
                                         .child(
                                             div()
-                                                .text_size(px(title_px))
-                                                .line_height(px(title_lh))
+                                                .text_size(px(26.))
+                                                .line_height(px(32.))
                                                 .font_weight(gpui::FontWeight::BOLD)
                                                 .text_color(theme::white())
                                                 .truncate()
@@ -1559,23 +1691,21 @@ impl MainWindow {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(artist_px))
-                                                .line_height(px(artist_lh))
+                                                .text_size(px(16.))
+                                                .line_height(px(22.))
                                                 .text_color(white_a(0.6))
                                                 .truncate()
                                                 .child(artist.clone()),
                                         ),
                                 )
-                                .child(
-                                    div().occlude().child(like_face(
-                                        like,
-                                        liked,
-                                        (40. * s).round(),
-                                        (22. * s).round(),
-                                        theme::text(),
-                                        false,
-                                    )),
-                                ),
+                                .child(div().occlude().child(like_face(
+                                    like,
+                                    liked,
+                                    40.,
+                                    22.,
+                                    theme::text(),
+                                    false,
+                                ))),
                         )
                 },
             ))
@@ -1635,7 +1765,11 @@ impl MainWindow {
                 })
                 .collect();
             groups.wrap_key = Some(wrap_key);
+            // Heights measured at the old wrap are stale. Lay every row out in
+            // full until the probes have measured the new ones.
+            self.fullscreen.full_frames = 3;
         }
+        let full_frames = self.fullscreen.full_frames;
 
         let sung_anchor = if current.is_empty() {
             lines
@@ -1735,15 +1869,35 @@ impl MainWindow {
                 lyric_motion::LINE_REST_SCALE
             };
             let paint = self.fullscreen.step_scale(index, grown * size_mult, wall);
+            let row_alpha = if !untimed && line.instrumental {
+                edge * depth_opacity
+            } else {
+                edge
+            };
+            let hidden = row_alpha <= 0.002;
+            // An off-screen row keeps only its measured box. Building and laying out
+            // every word of every line each frame cost more than painting them.
+            let height = heights.get(index).copied().unwrap_or(0.);
+            if hidden && ready && full_frames == 0 && height > 0.0 {
+                rows.push(
+                    div()
+                        .relative()
+                        .top(px(-offset))
+                        .w_full()
+                        .h(px(height))
+                        .child(probe)
+                        .into_any_element(),
+                );
+                continue;
+            }
             let content: AnyElement = if untimed {
                 div()
-                    .text_color(white_a(1.0))
+                    .text_color(white_a(row_alpha))
                     .child(line.words.clone())
                     .into_any_element()
             } else if line.instrumental {
                 let progress = lyrics::break_progress(lines, index, time);
                 let active = current.contains(&index);
-                let dot_font = font * paint;
                 div()
                     .w_full()
                     .min_h(px(font * 1.15))
@@ -1757,7 +1911,9 @@ impl MainWindow {
                         SpringAnimation::new(SpringConfig::new(170.0, 26.0, 1.0)).to(active),
                         move |el, phase| {
                             let phase = phase.0.clamp(0.0, 1.0);
-                            el.child(break_dots(progress, phase, dot_font, pulse))
+                            el.child(break_dots(
+                                progress, phase, font, pulse, row_alpha, paint, align,
+                            ))
                         },
                     )
                     .into_any_element()
@@ -1771,33 +1927,19 @@ impl MainWindow {
                     now_ms,
                     base: line_ink(distance),
                     detailed: !motion.still,
+                    alpha: row_alpha,
                 };
                 let (main, back) = &groups.lines[index];
                 let wrap = &groups.wraps[index];
-                let full = lyric_line(main, back, &wrap.main, &wrap.back, view, font, align);
-                if (paint - 1.0).abs() < 0.004 {
-                    full
-                } else {
-                    resting_scale(
-                        full,
-                        lyric_line(
-                            main,
-                            back,
-                            &wrap.main,
-                            &wrap.back,
-                            view,
-                            font * paint,
-                            align,
-                        ),
-                        align,
-                        font * paint,
-                    )
-                }
-            };
-            let row_opacity = if !untimed && line.instrumental {
-                edge * depth_opacity
-            } else {
-                edge
+                // Always under the transform, even at 1.0: glyphs inside it render
+                // in grayscale, and a switch to subpixel at full size read as the
+                // text changing weight.
+                glyph_scale(
+                    lyric_line(main, back, &wrap.main, &wrap.back, view, font, align),
+                    paint,
+                    align,
+                )
+                .into_any_element()
             };
             let row = div()
                 .id(arm_id.clone())
@@ -1807,7 +1949,9 @@ impl MainWindow {
                 .px(px(14.))
                 .py(px(LINE_PAD))
                 .rounded(px(14.))
-                .opacity(row_opacity)
+                // Off-screen rows keep their layout and the probe still measures
+                // them in prepaint; only their paint is skipped.
+                .when(hidden, |row| row.invisible())
                 .when(right, |row| row.text_right())
                 .when(centered, |row| row.text_center())
                 .child(probe)
@@ -1842,6 +1986,10 @@ impl MainWindow {
             rows.push(row.into_any_element());
         }
         self.fullscreen.groups = groups;
+        if self.fullscreen.full_frames > 0 {
+            self.fullscreen.full_frames -= 1;
+            window.request_animation_frame();
+        }
 
         let viewport_probe = {
             let measure = measure.clone();
@@ -1895,7 +2043,7 @@ impl MainWindow {
                     .line_height(px(font * LINE_HEIGHT))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::white())
-                    .opacity(if ready { 1.0 } else { 0.0 })
+                    .when(!ready, |column| column.invisible())
                     .children(rows),
             )
             .into_any_element();
@@ -1914,11 +2062,11 @@ fn backdrop_layer(image: Arc<Image>, alpha: f32, vw: f32, vh: f32, drift: f64) -
             .left(px((vw - side) / 2. + dx))
             .top(px((vh - side) / 2. + dy))
             .size(px(side))
-            .opacity(alpha * opacity)
             .child(
                 img(image.clone())
                     .size(px(side))
-                    .object_fit(ObjectFit::Cover),
+                    .object_fit(ObjectFit::Cover)
+                    .image_opacity(alpha * opacity),
             )
             .into_any_element()
     };

@@ -373,10 +373,13 @@ impl MainWindow {
     ) -> AnyElement {
         let hovered = self.hovered_ui.as_deref() == Some(id);
         let pressed = self.pressed_ui.as_deref() == Some(id);
+        let hover = control_hover(self.fullscreen.is_open());
         let hover_id = SharedString::from(format!("{id}-hover"));
         let on_hover = Self::hover_listener(SharedString::from(id), cx);
         let on_press = cx.listener(
             move |this: &mut MainWindow, _: &gpui::MouseDownEvent, _, cx| {
+                // A caption hit would start a window move and swallow the release.
+                cx.stop_propagation();
                 this.arm(id, true);
                 cx.notify();
             },
@@ -410,7 +413,14 @@ impl MainWindow {
                         }
                         None => icon_scaled(glyph, color, px(icon_size), scale).into_any_element(),
                     };
-                    frame.child(button_face(size, scale, hover_id.clone(), hovered, mark))
+                    frame.child(button_face(
+                        size,
+                        scale,
+                        hover_id.clone(),
+                        hovered,
+                        hover,
+                        mark,
+                    ))
                 },
             ))
             .into_any_element()
@@ -456,6 +466,7 @@ impl MainWindow {
                 let hovered = self.hovered_ui.as_deref() == Some(id);
                 let pressed = self.pressed_ui.as_deref() == Some(id);
                 let hover_id = SharedString::from(format!("{id}-hover"));
+                let hover = control_hover(self.fullscreen.is_open());
                 let volume = volume;
                 div()
                     .id(id)
@@ -469,6 +480,7 @@ impl MainWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.arm("mute", true);
                             cx.notify();
                         }),
@@ -495,6 +507,7 @@ impl MainWindow {
                                 scale,
                                 hover_id.clone(),
                                 hovered,
+                                hover,
                                 volume_icon(volume, scale),
                             ))
                         },
@@ -539,6 +552,7 @@ impl MainWindow {
         let dragging = self.drag == Some(kind);
         let hover_id = SharedString::from(id);
         let show_thumb = dragging || self.hovered_ui.as_ref() == Some(&hover_id);
+        let track = slider_track(self.fullscreen.is_open());
         div()
             .id(id)
             .group(id)
@@ -551,6 +565,7 @@ impl MainWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.drag = Some(kind);
                     this.drag_to(event.position.x, cx);
                 }),
@@ -611,7 +626,7 @@ impl MainWindow {
                     .top(track_top)
                     .h(track_h)
                     .rounded_full()
-                    .bg(theme::bg_elevated())
+                    .bg(track)
                     .child(div().h_full().w(relative(value)).rounded_full().bg(fill))
             })
             .child({
@@ -684,7 +699,6 @@ impl MainWindow {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
-                    cx.stop_propagation();
                     if !this.armed(&release_id) {
                         return;
                     }
@@ -773,11 +787,28 @@ fn faded_glyph(
         .into_any_element()
 }
 
+fn control_hover(fullscreen: bool) -> gpui::Rgba {
+    if fullscreen {
+        theme::white().opacity(0.16)
+    } else {
+        theme::hover()
+    }
+}
+
+fn slider_track(fullscreen: bool) -> gpui::Rgba {
+    if fullscreen {
+        theme::white().opacity(0.16)
+    } else {
+        theme::bg_elevated()
+    }
+}
+
 fn button_face(
     size: f32,
     scale: f32,
     hover_id: SharedString,
     hovered: bool,
+    hover: gpui::Rgba,
     mark: impl IntoElement,
 ) -> impl IntoElement {
     div()
@@ -797,11 +828,7 @@ fn button_face(
                     hover_id,
                     MainWindow::hover_spring(hovered),
                     move |layer, phase| {
-                        layer.child(scaled_disc(
-                            theme::hover().opacity(phase.0),
-                            px(size),
-                            scale,
-                        ))
+                        layer.child(scaled_disc(hover.opacity(phase.0), px(size), scale))
                     },
                 ),
         )

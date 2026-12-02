@@ -147,6 +147,38 @@ pub(crate) fn save_playback(db: &Connection, memory: &PlaybackMemory) -> Result<
     Ok(())
 }
 
+pub(crate) fn view_key(view: &LibraryView) -> String {
+    match view {
+        LibraryView::All => "all".into(),
+        LibraryView::Liked => "liked".into(),
+        LibraryView::Playlist(id) => format!("playlist:{id}"),
+    }
+}
+
+pub(crate) fn load_view_scrolls(db: &Connection) -> HashMap<String, f32> {
+    let Ok(mut statement) = db.prepare("SELECT view_key, offset FROM view_scroll") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+    }) else {
+        return HashMap::new();
+    };
+    rows.flatten()
+        .map(|(key, offset)| (key, offset as f32))
+        .collect()
+}
+
+pub(crate) fn save_view_scroll(db: &Connection, key: &str, offset: f32) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO view_scroll (view_key, offset) VALUES (?1, ?2)
+         ON CONFLICT(view_key) DO UPDATE SET offset = excluded.offset",
+        rusqlite::params![key, offset as f64],
+    )
+    .map_err(|error| format!("Could not save scroll position: {error}"))?;
+    Ok(())
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS library_roots (
     id INTEGER PRIMARY KEY,
@@ -201,6 +233,10 @@ CREATE TABLE IF NOT EXISTS app_state (
     repeat_mode TEXT NOT NULL DEFAULT 'off',
     playback_position REAL,
     was_playing INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS view_scroll (
+    view_key TEXT PRIMARY KEY,
+    offset REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS playback_stats (
     path_key TEXT PRIMARY KEY,
@@ -1285,6 +1321,24 @@ mod tests {
         assert!(again.tracks.is_empty());
         drop(again);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn view_scroll_roundtrip() {
+        let db = Connection::open_in_memory().unwrap();
+        ensure_schema(&db).unwrap();
+        save_view_scroll(&db, &view_key(&LibraryView::All), -1200.5).unwrap();
+        save_view_scroll(
+            &db,
+            &view_key(&LibraryView::Playlist("focus".into())),
+            -80.0,
+        )
+        .unwrap();
+        save_view_scroll(&db, &view_key(&LibraryView::All), -300.0).unwrap();
+        let loaded = load_view_scrolls(&db);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("all"), Some(&-300.0));
+        assert_eq!(loaded.get("playlist:focus"), Some(&-80.0));
     }
 
     #[test]

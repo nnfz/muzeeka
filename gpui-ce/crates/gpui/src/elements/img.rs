@@ -128,6 +128,7 @@ where
 /// The style of an image element.
 pub struct ImageStyle {
     grayscale: bool,
+    image_opacity: f32,
     object_fit: ObjectFit,
     loading: Option<Box<dyn Fn() -> AnyElement>>,
     fallback: Option<Box<dyn Fn() -> AnyElement>>,
@@ -137,6 +138,7 @@ impl Default for ImageStyle {
     fn default() -> Self {
         Self {
             grayscale: false,
+            image_opacity: 1.0,
             object_fit: ObjectFit::Contain,
             loading: None,
             fallback: None,
@@ -152,6 +154,13 @@ pub trait StyledImage: Sized {
     /// Set the image to be displayed in grayscale.
     fn grayscale(mut self, grayscale: bool) -> Self {
         self.image_style().grayscale = grayscale;
+        self
+    }
+
+    /// Multiply the image's alpha in its own sprite. Unlike `opacity`, this does
+    /// not composite the element through an offscreen group.
+    fn image_opacity(mut self, opacity: f32) -> Self {
+        self.image_style().image_opacity = opacity.clamp(0.0, 1.0);
         self
     }
 
@@ -493,7 +502,7 @@ impl Element for Img {
                         .get_bounds(bounds, data.size(layout_state.frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
-                        .paint_image(
+                        .paint_image_with_opacity(
                             bounds,
                             new_bounds,
                             corner_radii,
@@ -501,6 +510,7 @@ impl Element for Img {
                             data,
                             layout_state.frame_index,
                             self.style.grayscale,
+                            self.style.image_opacity,
                         )
                         .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {

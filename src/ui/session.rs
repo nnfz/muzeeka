@@ -242,6 +242,7 @@ pub struct Session {
     playing_playlist: Option<String>,
     playback_saved_at: Option<Instant>,
     playback_stamp: Option<PlaybackStamp>,
+    view_scrolls: HashMap<String, f32>,
     db: Option<Connection>,
 }
 
@@ -327,6 +328,7 @@ impl Session {
     fn from_library(library: LoadedLibrary) -> Self {
         let volume = library.volume;
         let liked_order = catalog::load_liked_order(&library.db).unwrap_or_default();
+        let view_scrolls = catalog::load_view_scrolls(&library.db);
         let mut session = Self {
             tracks: library.tracks,
             liked_order,
@@ -363,6 +365,7 @@ impl Session {
             playing_playlist: library.playing_playlist_id,
             playback_saved_at: None,
             playback_stamp: None,
+            view_scrolls,
             db: Some(library.db),
         };
         session.rebuild_indexes();
@@ -408,6 +411,7 @@ impl Session {
             playing_playlist: None,
             playback_saved_at: None,
             playback_stamp: None,
+            view_scrolls: HashMap::new(),
             db: None,
         }
     }
@@ -468,6 +472,7 @@ impl Session {
             playing_playlist: None,
             playback_saved_at: None,
             playback_stamp: None,
+            view_scrolls: HashMap::new(),
             db: None,
         };
         session.rebuild_indexes();
@@ -1951,8 +1956,12 @@ impl Session {
         if self.random_jumps() {
             self.shuffle_order.clear();
         }
-        self.output_play(0.0);
+        let started = self.output_play(0.0);
         self.remember_playback(true);
+        if !started {
+            let failure = self.playback_error.clone();
+            self.skip_from(1, true, failure);
+        }
     }
 
     pub fn play_playlist(&mut self, id: &str) {
@@ -2017,6 +2026,23 @@ impl Session {
         if self.shuffle {
             self.rebuild_shuffle();
         }
+    }
+
+    pub(crate) fn saved_scroll(&self, view: &LibraryView) -> Option<f32> {
+        self.view_scrolls.get(&catalog::view_key(view)).copied()
+    }
+
+    pub(crate) fn remember_scroll(&mut self, view: &LibraryView, offset: f32) {
+        let key = catalog::view_key(view);
+        if self.view_scrolls.get(&key) == Some(&offset) {
+            return;
+        }
+        if let Some(db) = self.db.as_ref() {
+            if let Err(error) = catalog::save_view_scroll(db, &key, offset) {
+                eprintln!("{error}");
+            }
+        }
+        self.view_scrolls.insert(key, offset);
     }
 
     fn remember_playback(&mut self, force: bool) {
@@ -2180,39 +2206,66 @@ impl Session {
         self.skip(-1);
     }
 
+    /// Moves to the neighbouring track. A track that fails to start (for example a
+    /// missing file) is reported and skipped, so the queue keeps going. The number of
+    /// attempts is bounded by the queue length so an all-missing queue ends in a pause.
     fn skip(&mut self, direction: i32) {
+        self.skip_from(direction, false, None);
+    }
+
+    /// `force` ignores repeat-one, which would otherwise restart the track that just
+    /// failed. `failure` is an error that already happened and is shown again if a
+    /// later track starts and clears it.
+    fn skip_from(&mut self, direction: i32, force: bool, mut failure: Option<String>) {
+        let attempts = self.queue.len().max(1);
+        for _ in 0..attempts {
+            if !self.skip_step(direction, force) {
+                break;
+            }
+            failure = self.playback_error.clone();
+        }
+        if self.playing {
+            if let Some(error) = failure {
+                self.note_playback_error(error);
+            }
+        }
+    }
+
+    /// One move of `skip`. Returns true when the chosen track did not start and
+    /// the next one should be tried.
+    fn skip_step(&mut self, direction: i32, force: bool) -> bool {
         let Some(current) = self.current else {
             if let Some(first) = self.queue.first().copied() {
                 self.play(first, self.queue.clone());
             }
-            return;
+            return false;
         };
-        if direction > 0 && self.repeat == RepeatMode::One {
+        if direction > 0 && self.repeat == RepeatMode::One && !force {
             self.position = 0.0;
             self.playing = true;
             self.output_play(0.0);
             self.remember_playback(true);
-            return;
+            return false;
         }
         if self.queue.is_empty() {
             self.playing = false;
             self.output_pause();
             self.remember_playback(true);
-            return;
+            return false;
         }
         if self.random_jumps() {
             let Some(id) = self.pick_random(current) else {
                 self.playing = false;
                 self.output_pause();
                 self.remember_playback(true);
-                return;
+                return false;
             };
             self.current = Some(id);
             self.position = 0.0;
             self.playing = true;
-            self.output_play(0.0);
+            let started = self.output_play(0.0);
             self.remember_playback(true);
-            return;
+            return !started;
         }
         let deck = self.shuffled_deck();
         if deck && !self.order_matches() {
@@ -2225,11 +2278,12 @@ impl Session {
         } else {
             step_back(self.play_order(), current, wrap)
         };
+        let mut retry = false;
         if let Some(id) = next {
             self.current = Some(id);
             self.position = 0.0;
             self.playing = true;
-            self.output_play(0.0);
+            retry = !self.output_play(0.0);
         } else {
             self.playing = false;
             if let Some(track) = self.track(current) {
@@ -2238,6 +2292,7 @@ impl Session {
             self.output_pause();
         }
         self.remember_playback(true);
+        retry
     }
 
     pub fn seek(&mut self, fraction: f32) {
@@ -2405,7 +2460,7 @@ impl Session {
                 .map(|track| track.duration)
                 .unwrap_or(0.0),
         );
-        if self.hold || !output_settled(self.armed_at, duration) {
+        if self.hold || !self.playing || !output_settled(self.armed_at, duration) {
             return false;
         }
         if playback_reached_end(self.heard_to, snap.position, duration) {
@@ -2416,15 +2471,16 @@ impl Session {
         false
     }
 
-    fn output_play(&mut self, resume_at: f64) {
+    /// Returns false when the engine could not start the track.
+    fn output_play(&mut self, resume_at: f64) -> bool {
         if self.engine.is_none() {
-            return;
+            return true;
         }
         let Some(id) = self.current else {
-            return;
+            return true;
         };
         let Some(path) = self.track(id).map(|track| track.path.clone()) else {
-            return;
+            return true;
         };
         let queue = self.output_queue(id);
         let volume = self.volume;
@@ -2440,8 +2496,9 @@ impl Session {
         if let Err(error) = played {
             self.playing = false;
             self.hold = true;
+            self.armed_at = None;
             self.note_playback_error(error);
-            return;
+            return false;
         }
         self.clear_playback_error();
         if resume_at > 0.25 {
@@ -2453,6 +2510,7 @@ impl Session {
         if let Some(engine) = self.engine.as_ref() {
             let _ = engine.set_volume(volume);
         }
+        true
     }
 
     fn output_pause(&mut self) {
@@ -3175,9 +3233,14 @@ impl Session {
     }
 
     pub(crate) fn plugin_pause(&mut self) {
-        if self.playing {
-            self.toggle_playback(Vec::new());
+        if self.current.is_none() {
+            return;
         }
+        // The hardware button must pause even when the flag lagged the engine.
+        if !self.playing {
+            self.playing = true;
+        }
+        self.toggle_playback(Vec::new());
     }
 
     pub(crate) fn plugin_resume(&mut self) {

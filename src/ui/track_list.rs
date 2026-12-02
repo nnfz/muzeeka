@@ -559,7 +559,7 @@ impl MainWindow {
                         div()
                             .relative()
                             .w(px(self.album_width))
-                            .h(px(14.))
+                            .h(px(17.))
                             .mr(px(COL_GAP))
                             .flex_shrink_0()
                             .flex()
@@ -570,7 +570,7 @@ impl MainWindow {
                                     .min_w(px(0.))
                                     .text_left()
                                     .text_size(px(12.))
-                                    .line_height(px(14.))
+                                    .line_height(px(17.))
                                     .text_color(theme::text_muted())
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -706,10 +706,13 @@ impl MainWindow {
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(px(15.))
+                            // The paint layer is the line box. 13px Google Sans
+                            // needs ~16.3px and a Segoe UI fallback ~17.3px, so
+                            // 15px shaved the bottoms of letters.
+                            .h(px(18.))
                             .flex_shrink_0()
                             .text_size(px(13.))
-                            .line_height(px(15.))
+                            .line_height(px(18.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(if current {
                                 theme::accent()
@@ -722,10 +725,14 @@ impl MainWindow {
                     )
                     .child(
                         div()
-                            .h(px(14.))
+                            // 18 + 17 line boxes sit 3px further apart than the
+                            // old 15 + 14 ones. This cancels that, so the
+                            // baselines stay put while descenders still fit.
+                            .mt(px(-3.))
+                            .h(px(17.))
                             .flex_shrink_0()
                             .text_size(px(12.))
-                            .line_height(px(14.))
+                            .line_height(px(17.))
                             .text_color(theme::text_muted())
                             .whitespace_nowrap()
                             .truncate()

@@ -1323,6 +1323,7 @@ pub struct Window {
     /// Inset transitions use these bounds to resolve `auto` from the child's rendered position.
     style_transition_containing_bounds: Option<Bounds<Pixels>>,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
+    glyph_transform_stack: Vec<TransformationMatrix>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2078,6 +2079,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             style_transition_containing_bounds: None,
             content_mask_stack: Vec::new(),
+            glyph_transform_stack: Vec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input_active: false,
@@ -4002,6 +4004,36 @@ impl Window {
         }
     }
 
+    /// Paint text glyphs and monochrome SVGs drawn by `f` through `transform`, in device
+    /// pixels, on the GPU. The glyphs keep their rasterized size, so animating the transform
+    /// never reshapes or re-rasterizes text. Glyphs under a transform always render in
+    /// grayscale, so their weight does not change when the transform reaches identity.
+    /// Quads, images and hitboxes are not transformed.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_glyph_transform<R>(
+        &mut self,
+        transform: TransformationMatrix,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let composed = match self.glyph_transform_stack.last() {
+            Some(outer) => outer.compose(transform),
+            None => transform,
+        };
+        self.glyph_transform_stack.push(composed);
+        let result = f(self);
+        self.glyph_transform_stack.pop();
+        result
+    }
+
+    fn glyph_transform(&self) -> TransformationMatrix {
+        self.glyph_transform_stack
+            .last()
+            .copied()
+            .unwrap_or_else(TransformationMatrix::unit)
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(
@@ -4909,6 +4941,7 @@ impl Window {
             size: tile.bounds.size.map(Into::into),
         };
         let content_mask = self.snapped_content_mask();
+        let transformation = self.glyph_transform();
 
         match entry.format {
             RasterizedGlyphFormat::AlphaMask => {
@@ -4919,7 +4952,7 @@ impl Window {
                     content_mask,
                     color: mask_color.into(),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             }
             RasterizedGlyphFormat::BgraSubpixelMask => {
@@ -4930,7 +4963,7 @@ impl Window {
                     content_mask,
                     color: mask_color.into(),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                 });
             }
             RasterizedGlyphFormat::BgraColor => {
@@ -4950,7 +4983,7 @@ impl Window {
     }
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
-        if self.next_frame.scene.is_in_filter_group() {
+        if self.next_frame.scene.is_in_filter_group() || !self.glyph_transform_stack.is_empty() {
             return false;
         }
 
@@ -5077,6 +5110,7 @@ impl Window {
             .map_origin(|value| ScaledPixels(round_half_toward_zero(value.0)))
             .map_size(|size| size.ceil());
 
+        let transformation = self.glyph_transform().compose(transformation);
         self.next_frame.scene.insert_primitive(MonochromeSprite {
             order: 0,
             padding: 0,
@@ -5109,7 +5143,35 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_with_opacity(
+            bounds,
+            image_bounds,
+            corner_radii,
+            corner_smoothing,
+            data,
+            frame_index,
+            grayscale,
+            1.0,
+        )
+    }
+
+    /// Like [`Self::paint_image`], with the image's alpha multiplied by `opacity`
+    /// in the sprite itself, so no offscreen group is needed.
+    pub fn paint_image_with_opacity(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        opacity: f32,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
+        if opacity <= 0.0 {
+            return Ok(());
+        }
 
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
@@ -5192,7 +5254,7 @@ impl Window {
             content_mask,
             corner_radii,
             tile: sub_tile,
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
         });
         Ok(())
     }

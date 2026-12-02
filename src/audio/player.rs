@@ -4020,6 +4020,9 @@ impl Player {
         let (fade_started, gen) = self.run_on_bass_thread(|inner| {
             if inner.mixer_handle != 0 {
                 inner.user_paused = true;
+                // A paused mixer often reports stopped. Gapless treats that as the
+                // end of the track and starts the next one. Hold it until resume.
+                inner.suppress_gapless_until = u64::MAX;
                 if let Some(live) = inner.live_source.as_mut() {
                     live.mark_paused(Self::now_millis());
                 }
@@ -4063,6 +4066,9 @@ impl Player {
         let _ops = self.ops.lock();
         self.run_on_bass_thread(|inner| {
             Self::cancel_pending_pause(inner);
+            if inner.suppress_gapless_until == u64::MAX {
+                inner.suppress_gapless_until = 0;
+            }
             if let Some(live) = inner.live_source.as_mut() {
                 live.mark_resumed(Self::now_millis());
             }
@@ -4443,9 +4449,13 @@ impl Player {
                     .to_string()
             });
             return PlayerStateSnapshot {
-                state: PlaybackState::Stopped,
+                state: if inner.user_paused {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Stopped
+                },
                 is_playing: false,
-                is_paused: false,
+                is_paused: inner.user_paused,
                 volume: inner.volume,
                 position,
                 duration,
@@ -4794,6 +4804,9 @@ impl Player {
             PlaybackState::Stopped if *was => {
                 let recovered = player_for_main
                     .run_on_bass_thread(|inner| {
+                        if inner.user_paused {
+                            return Ok(None);
+                        }
                         if !Self::has_next_in_gapless_queue(inner) {
                             return Ok(None);
                         }
@@ -4844,6 +4857,9 @@ impl Player {
 
                 let ended_path = player_for_main
                     .run_on_bass_thread(|inner| {
+                        if inner.user_paused {
+                            return Ok(None::<String>);
+                        }
                         let now = Self::now_millis();
                         if now < inner.suppress_gapless_until {
                             return Ok(None::<String>);
