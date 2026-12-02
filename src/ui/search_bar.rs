@@ -473,6 +473,12 @@ impl MainWindow {
                 .w_full()
                 .with_fixed_item_size(size(px(0.), px(SEARCH_ROW_H)))
                 .track_scroll(&self.search_scroll)
+                .on_mouse_down(
+                    gpui::MouseButton::Middle,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        this.begin_autoscroll(Scroller::Search, event.position, window, cx);
+                    }),
+                )
                 .on_scroll_wheel(cx.listener(
                     |this, event: &gpui::ScrollWheelEvent, window, cx| {
                         this.note_scroll(Scroller::Search, event, window, cx);

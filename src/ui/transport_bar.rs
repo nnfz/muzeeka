@@ -554,6 +554,8 @@ impl MainWindow {
         let hover_id = SharedString::from(id);
         let show_thumb = dragging || self.hovered_ui.as_ref() == Some(&hover_id);
         let track = slider_track(self.fullscreen.is_open());
+        let show_percent =
+            kind == SliderDrag::Volume && (dragging || self.session.read(cx).volume_hud_visible());
         div()
             .id(id)
             .group(id)
@@ -599,6 +601,22 @@ impl MainWindow {
                     }
                 }),
             )
+            .when(show_percent, |slider| {
+                slider.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.))
+                        .left(relative(value))
+                        .ml(px(-20.))
+                        .w(px(40.))
+                        .flex()
+                        .justify_center()
+                        .py(px(2.))
+                        .text_size(px(11.))
+                        .text_color(theme::text_secondary())
+                        .child(format!("{}%", (value * 100.0).round() as i32)),
+                )
+            })
             .child(
                 canvas(
                     move |bounds, _window, app| {

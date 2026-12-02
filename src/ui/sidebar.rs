@@ -551,6 +551,17 @@ impl MainWindow {
                 .with_fixed_item_size(size(px(0.), px(slot_h)))
                 .size_full()
                 .track_scroll(&self.sidebar_scroll)
+                .on_mouse_down(
+                    gpui::MouseButton::Middle,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        this.begin_autoscroll(
+                            crate::ui::main_window::Scroller::Sidebar,
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .on_scroll_wheel(cx.listener(
                     |this, event: &gpui::ScrollWheelEvent, window, cx| {
                         this.note_scroll(

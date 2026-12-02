@@ -228,6 +228,7 @@ pub struct Session {
     pub playlist_density: PlaylistDensity,
     pub playback_error: Option<String>,
     playback_error_until: Option<Instant>,
+    volume_hud_until: Option<Instant>,
     cue_containers: HashSet<TrackId>,
     list_epoch: u64,
     index_by_id: HashMap<TrackId, usize>,
@@ -351,6 +352,7 @@ impl Session {
             playlist_density: PlaylistDensity::Normal,
             playback_error: None,
             playback_error_until: None,
+            volume_hud_until: None,
             cue_containers: HashSet::new(),
             list_epoch: 0,
             index_by_id: HashMap::new(),
@@ -397,6 +399,7 @@ impl Session {
             playlist_density: PlaylistDensity::Normal,
             playback_error: None,
             playback_error_until: None,
+            volume_hud_until: None,
             cue_containers: HashSet::new(),
             list_epoch: 0,
             index_by_id: HashMap::new(),
@@ -458,6 +461,7 @@ impl Session {
             playlist_density: PlaylistDensity::Normal,
             playback_error: None,
             playback_error_until: None,
+            volume_hud_until: None,
             cue_containers: HashSet::new(),
             list_epoch: 0,
             index_by_id: HashMap::new(),
@@ -2352,6 +2356,7 @@ impl Session {
         if self.volume > 0.0 {
             self.last_volume = self.volume;
         }
+        self.show_volume_hud();
         self.output_volume();
         self.remember_playback(false);
     }
@@ -2367,8 +2372,28 @@ impl Session {
                 0.7
             };
         }
+        self.show_volume_hud();
         self.output_volume();
         self.remember_playback(true);
+    }
+
+    fn show_volume_hud(&mut self) {
+        self.volume_hud_until = Some(Instant::now() + VOLUME_HUD_TTL);
+    }
+
+    pub fn volume_hud_visible(&self) -> bool {
+        self.volume_hud_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn expire_volume_hud(&mut self) -> bool {
+        let expired = self
+            .volume_hud_until
+            .is_some_and(|until| Instant::now() >= until);
+        if expired {
+            self.volume_hud_until = None;
+        }
+        expired
     }
 
     /// Returns true only when something other than the steadily advancing
@@ -2376,7 +2401,11 @@ impl Session {
     /// transport layer; notifying the whole window on every tick would rebuild
     /// every visible list row ten times a second.
     pub fn tick(&mut self, dt: f64) -> bool {
-        let expired = self.expire_playback_error();
+        // The volume label is repainted while visible so changes made by
+        // plugins (which don't notify the window) show up, and once more on
+        // expiry to hide it.
+        let expired =
+            self.expire_playback_error() | self.expire_volume_hud() | self.volume_hud_visible();
         if self.engine.is_some() {
             let old_track = self.current;
             let old_playing = self.playing;
@@ -2826,6 +2855,7 @@ fn gapless_window(order: &[TrackId], id: TrackId, repeat_all: bool) -> Vec<Track
 }
 
 const PLAYBACK_ERROR_TTL: Duration = Duration::from_secs(8);
+const VOLUME_HUD_TTL: Duration = Duration::from_millis(1200);
 
 pub fn format_window_title(artist: &str, title: &str) -> String {
     let artist = artist.trim();
@@ -4253,6 +4283,21 @@ mod tests {
                 .track_ids
                 .contains(&track.id)
         }));
+    }
+
+    #[test]
+    fn volume_hud_shows_on_any_change_and_expires() {
+        let mut session = Session::preview();
+        assert!(!session.volume_hud_visible());
+        session.set_volume(0.3);
+        assert!(session.volume_hud_visible());
+        assert!(session.tick(0.1));
+        session.volume_hud_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!session.volume_hud_visible());
+        assert!(session.tick(0.1));
+        assert!(!session.tick(0.1));
+        session.toggle_mute();
+        assert!(session.volume_hud_visible());
     }
 
     #[test]

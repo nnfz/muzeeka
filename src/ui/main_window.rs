@@ -80,6 +80,7 @@ pub struct MainWindow {
     pub(crate) search_pick: usize,
     pub(crate) search_pick_query: String,
     bar_drag: Option<BarDrag>,
+    autoscroll: Option<AutoScroll>,
     menu: PopMenu,
     pub(crate) rename_field: gpui::Entity<TextField>,
     rename_wired: bool,
@@ -230,6 +231,24 @@ struct BarDrag {
     travel: f32,
     max: f32,
 }
+
+/// Browser-style middle-button autoscroll. The list moves at a speed that
+/// grows with the pointer's distance from the anchor set by the click.
+#[derive(Clone, Copy)]
+struct AutoScroll {
+    which: Scroller,
+    anchor: gpui::Point<Pixels>,
+    pressed_at: Instant,
+    stamp: Instant,
+    /// A short click keeps scrolling after the button is released.
+    sticky: bool,
+}
+
+const AUTOSCROLL_DEADZONE: f32 = 12.;
+const AUTOSCROLL_REACH: f32 = 260.;
+const AUTOSCROLL_GAIN: f32 = 9.;
+const AUTOSCROLL_BOOST: f32 = 0.12;
+const AUTOSCROLL_CLICK: std::time::Duration = std::time::Duration::from_millis(300);
 
 fn thumb_metrics(offset: f32, viewport: f32, max: f32) -> Option<(f32, f32, f32)> {
     if max <= 1. || viewport <= 1. {
@@ -492,6 +511,7 @@ impl MainWindow {
             search_pick: 0,
             search_pick_query: String::new(),
             bar_drag: None,
+            autoscroll: None,
             menu: PopMenu::None,
             rename_field,
             rename_wired: false,
@@ -793,6 +813,90 @@ impl MainWindow {
             travel,
             max,
         });
+        cx.notify();
+    }
+
+    pub(crate) fn begin_autoscroll(
+        &mut self,
+        which: Scroller,
+        anchor: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let handle = self.scroll_handle(which);
+        if handle.max_offset().y.as_f32() <= 0. {
+            return;
+        }
+        self.ease_mut(which).snap(handle.offset().y.as_f32());
+        let now = Instant::now();
+        self.autoscroll = Some(AutoScroll {
+            which,
+            anchor,
+            pressed_at: now,
+            stamp: now,
+            sticky: false,
+        });
+        self.queue_autoscroll(window, cx);
+        cx.notify();
+    }
+
+    /// Ends autoscroll. Returns whether one was running.
+    fn stop_autoscroll(&mut self, cx: &mut Context<Self>) -> bool {
+        let was = self.autoscroll.take().is_some();
+        if was {
+            cx.notify();
+        }
+        was
+    }
+
+    fn release_autoscroll(&mut self, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(mut auto) = self.autoscroll else {
+            return;
+        };
+        if auto.sticky {
+            return;
+        }
+        let moved = (position.y.as_f32() - auto.anchor.y.as_f32()).abs() > AUTOSCROLL_DEADZONE;
+        if auto.pressed_at.elapsed() < AUTOSCROLL_CLICK && !moved {
+            auto.sticky = true;
+            self.autoscroll = Some(auto);
+        } else {
+            self.autoscroll = None;
+        }
+        cx.notify();
+    }
+
+    fn queue_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity().clone();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| this.advance_autoscroll(window, cx));
+        });
+    }
+
+    fn advance_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut auto) = self.autoscroll else {
+            return;
+        };
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(auto.stamp)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        auto.stamp = now;
+        let dy = window.mouse_position().y.as_f32() - auto.anchor.y.as_f32();
+        let excess = (dy.abs() - AUTOSCROLL_DEADZONE).max(0.);
+        if excess > 0. {
+            let handle = self.scroll_handle(auto.which);
+            let max = handle.max_offset().y.as_f32().max(0.);
+            let reach = excess.min(AUTOSCROLL_REACH);
+            let speed = (reach * AUTOSCROLL_GAIN + reach * reach * AUTOSCROLL_BOOST) * dy.signum();
+            let next = (handle.offset().y.as_f32() - speed * dt).clamp(-max, 0.);
+            handle.set_offset(point(px(0.), px(next)));
+            self.ease_mut(auto.which).snap(next);
+        }
+        self.autoscroll = Some(auto);
+        self.queue_autoscroll(window, cx);
         cx.notify();
     }
 
@@ -1104,6 +1208,9 @@ impl Render for MainWindow {
                     window.cycle_debug_frame_overlay_mode();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.stop_autoscroll(cx) {
+                    return;
+                }
                 if event.keystroke.key == "escape" && this.download.open {
                     this.download.open = false;
                     cx.notify();
@@ -1131,13 +1238,35 @@ impl Render for MainWindow {
                     }
                 },
             ))
+            .on_mouse_down_all({
+                // Any press ends a running autoscroll. Capture runs before the
+                // rows, so the click that stops it does not also activate one.
+                let view = cx.entity();
+                move |_: &gpui::MouseDownEvent, phase, _: &gpui::Hitbox, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    view.update(cx, |this, cx| {
+                        if this.stop_autoscroll(cx) {
+                            cx.stop_propagation();
+                        }
+                    });
+                }
+            })
             .on_mouse_up_all({
                 // Same occlusion: a release over the chrome never hovered the
                 // root, so the press scale and the slider drag stayed latched.
                 // Bubble runs after the control that owns the click.
                 let view = cx.entity();
                 move |event: &gpui::MouseUpEvent, phase, _: &gpui::Hitbox, _, cx| {
-                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if event.button == MouseButton::Middle {
+                        view.update(cx, |this, cx| this.release_autoscroll(event.position, cx));
+                        return;
+                    }
+                    if event.button != MouseButton::Left {
                         return;
                     }
                     view.update(cx, |this, cx| {
@@ -1208,6 +1337,19 @@ impl Render for MainWindow {
             .children(fullscreen)
             .child(self.drop_overlay(window, cx))
             .child(self.menu_layer(window, cx))
+            .when_some(self.autoscroll, |root, auto| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(auto.anchor.x - px(10.))
+                        .top(auto.anchor.y - px(10.))
+                        .size(px(20.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::text_muted())
+                        .bg(theme::bg_deep()),
+                )
+            })
     }
 }
 
