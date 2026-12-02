@@ -1170,6 +1170,7 @@ impl Session {
         });
         self.view = LibraryView::Playlist(id);
         self.rebuild_indexes();
+        self.remember_playback(true);
     }
 
     pub fn rename_playlist(&mut self, id: &str, name: &str) {
@@ -1194,6 +1195,7 @@ impl Session {
         self.playlists.retain(|playlist| playlist.id != id);
         if matches!(&self.view, LibraryView::Playlist(open) if open == id) {
             self.view = LibraryView::All;
+            self.remember_playback(true);
         }
         self.rebuild_indexes();
     }
@@ -2059,6 +2061,14 @@ impl Session {
         self.view_scrolls.insert(key, offset);
     }
 
+    pub fn set_view(&mut self, view: LibraryView) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.remember_playback(true);
+    }
+
     fn remember_playback(&mut self, force: bool) {
         if self.db.is_none() {
             return;
@@ -2087,7 +2097,7 @@ impl Session {
             }
         }
         let memory = catalog::PlaybackMemory {
-            active_playlist_id: self.active_playlist_id(),
+            active_playlist_id: Some(catalog::view_to_stored(&self.view)),
             playing_playlist_id: self.playing_playlist.clone(),
             current_file: file,
             volume: self.volume,

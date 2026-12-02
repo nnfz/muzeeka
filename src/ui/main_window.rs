@@ -1479,7 +1479,7 @@ impl MainWindow {
         self.swap_view_scroll(&previous, &view, cx);
         self.clear_selection();
         self.session.update(cx, |session, cx| {
-            session.view = view;
+            session.set_view(view);
             cx.notify();
         });
         let y = self.track_scroll.0.borrow().base_handle.offset().y.as_f32();

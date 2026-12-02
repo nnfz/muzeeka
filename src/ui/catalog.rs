@@ -32,6 +32,7 @@ pub struct LoadedLibrary {
 }
 
 pub(crate) struct PlaybackMemory {
+    /// The open view, encoded by `view_to_stored`.
     pub active_playlist_id: Option<String>,
     pub playing_playlist_id: Option<String>,
     pub current_file: Option<String>,
@@ -82,10 +83,7 @@ fn load_db(db_path: &Path) -> Result<LoadedLibrary, String> {
 
     let (tracks, playlists) = read_lists(&db)?;
     let stored = load_state(&db)?;
-    let view = match stored.active_playlist_id.clone() {
-        Some(id) if playlists.iter().any(|playlist| playlist.id == id) => LibraryView::Playlist(id),
-        _ => LibraryView::All,
-    };
+    let view = stored_view(stored.active_playlist_id.as_deref(), &playlists);
     let current = stored
         .current_file
         .as_deref()
@@ -109,6 +107,29 @@ fn load_db(db_path: &Path) -> Result<LoadedLibrary, String> {
         was_playing: stored.was_playing && current.is_some(),
         db,
     })
+}
+
+const STORED_VIEW_ALL: &str = "@all";
+const STORED_VIEW_LIKED: &str = "@liked";
+
+/// Value for `app_state.active_playlist_id`. The `@` prefix keeps the two
+/// built-in views from colliding with playlist ids.
+pub(crate) fn view_to_stored(view: &LibraryView) -> String {
+    match view {
+        LibraryView::All => STORED_VIEW_ALL.into(),
+        LibraryView::Liked => STORED_VIEW_LIKED.into(),
+        LibraryView::Playlist(id) => id.clone(),
+    }
+}
+
+pub(crate) fn stored_view(stored: Option<&str>, playlists: &[Playlist]) -> LibraryView {
+    match stored {
+        Some(STORED_VIEW_LIKED) => LibraryView::Liked,
+        Some(id) if playlists.iter().any(|playlist| playlist.id == id) => {
+            LibraryView::Playlist(id.to_string())
+        }
+        _ => LibraryView::All,
+    }
 }
 
 pub(crate) fn save_playback(db: &Connection, memory: &PlaybackMemory) -> Result<(), String> {
@@ -1374,5 +1395,27 @@ mod tests {
         assert!(loaded.shuffle);
         assert_eq!(loaded.repeat, RepeatMode::All);
         assert!((loaded.volume - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn open_view_roundtrip_keeps_all_liked_and_playlists() {
+        let playlists = vec![Playlist {
+            id: "focus".into(),
+            name: "Focus".into(),
+            track_ids: Vec::new(),
+            cover: None,
+            cover_path: None,
+            mix_mode: false,
+        }];
+        for view in [
+            LibraryView::All,
+            LibraryView::Liked,
+            LibraryView::Playlist("focus".into()),
+        ] {
+            let stored = view_to_stored(&view);
+            assert_eq!(stored_view(Some(&stored), &playlists), view);
+        }
+        assert_eq!(stored_view(None, &playlists), LibraryView::All);
+        assert_eq!(stored_view(Some("gone"), &playlists), LibraryView::All);
     }
 }
