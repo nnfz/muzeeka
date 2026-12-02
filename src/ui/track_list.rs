@@ -509,6 +509,19 @@ impl MainWindow {
             .item_drag
             .as_ref()
             .is_some_and(|drag| drag.lifts_track(id));
+        // Lifted rows paint in a deferred layer above everything, so clip that
+        // layer to the list body or they would spill over the header and sidebar.
+        let body_mask = {
+            let panel = self.track_panel_bounds();
+            let header = px(crate::ui::item_drag::TRACK_HEADER_H);
+            (panel.size.height > header + px(1.)).then(|| gpui::ContentMask {
+                bounds: gpui::Bounds::new(
+                    gpui::point(panel.origin.x, panel.origin.y + header),
+                    size(panel.size.width, panel.size.height - header),
+                ),
+                ..Default::default()
+            })
+        };
         let held = lifted.then(|| {
             let scroll = -self.track_scroll.0.borrow().base_handle.offset().y.as_f32();
             self.item_drag
@@ -722,7 +735,11 @@ impl MainWindow {
                     ),
             ));
         if lifted {
-            deferred(row).priority(1).into_any_element()
+            let layer = deferred(row).priority(1);
+            match body_mask {
+                Some(mask) => layer.content_mask(mask).into_any_element(),
+                None => layer.into_any_element(),
+            }
         } else {
             row.into_any_element()
         }
