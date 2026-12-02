@@ -304,6 +304,18 @@ mod source {
         (tile_origin + unit_position * tile_size) / texture_size
     }
 
+    /// Keeps a linear sample inside its own atlas tile. Tiles are packed with no
+    /// padding, so a transformed sprite whose sample points fall between texels
+    /// otherwise blends in the edge of the neighboring tile.
+    pub fn clamp_to_atlas_tile(position: Vec2f, tile: AtlasTile, atlas_size: Vec2u) -> Vec2f {
+        let tile_origin = vec2f(tile.bounds.origin.x as f32, tile.bounds.origin.y as f32);
+        let tile_size = vec2f(tile.bounds.size.x as f32, tile.bounds.size.y as f32);
+        let texture_size = vec2f(atlas_size.x as f32, atlas_size.y as f32);
+        let low = (tile_origin + vec2f(0.5, 0.5)) / texture_size;
+        let high = (tile_origin + tile_size - vec2f(0.5, 0.5)) / texture_size;
+        max(min(position, high), low)
+    }
+
     pub fn color_brightness(color: Vec3f) -> f32 {
         dot(color, REC_601_LUMA_WEIGHTS)
     }
