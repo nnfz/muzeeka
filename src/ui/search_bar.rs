@@ -441,6 +441,7 @@ impl MainWindow {
                                         track.duration,
                                         session.playlist_label(id),
                                         session.current,
+                                        session.playing,
                                         row == pick,
                                     ))
                                 })
@@ -457,10 +458,11 @@ impl MainWindow {
                                     duration,
                                     playlist,
                                     current,
+                                    playing,
                                     primary,
                                 )) => view.search_result_row(
-                                    id, title, artist, cover, duration, playlist, current, primary,
-                                    cx,
+                                    id, title, artist, cover, duration, playlist, current, playing,
+                                    primary, cx,
                                 ),
                                 None => div().w_full().h(px(SEARCH_ROW_H)).into_any_element(),
                             })
@@ -489,11 +491,14 @@ impl MainWindow {
         duration: f64,
         playlist: Option<String>,
         current: Option<TrackId>,
+        playing: bool,
         primary: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = current == Some(id);
         let row_id = gpui::SharedString::from(format!("search-hit-{}", id.0));
+        let arm_id = row_id.clone();
+        let release_id = row_id.clone();
         let secondary = match playlist {
             Some(name) => format!("{artist} · {name}"),
             None => artist,
@@ -501,6 +506,7 @@ impl MainWindow {
         let features = gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
         let cover_key = format!("search-{}", id.0);
         let go_key = cover_key.clone();
+
         div()
             .id(row_id)
             .w_full()
@@ -509,22 +515,46 @@ impl MainWindow {
             .gap(px(10.))
             .h(px(SEARCH_ROW_H))
             .px(px(12.))
-            .when(active || primary, |row| row.bg(theme::accent_soft()))
-            .hover_style(|style| {
-                style.bg(if active || primary {
-                    theme::accent_soft()
-                } else {
-                    theme::hover()
-                })
-            })
-            .child(
-                self.cover_with_play(&cover_key, 28., cover.as_deref(), cx, move |this, cx| {
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _| {
+                    this.arm(arm_id.clone(), false);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if !this.armed(&release_id) {
+                        return;
+                    }
                     this.session.update(cx, |session, cx| {
                         session.play_track(id, None);
                         cx.notify();
                     });
                 }),
             )
+            .when(primary, |row| row.bg(theme::accent_soft()))
+            .hover_style(|style| {
+                style.bg(if primary {
+                    theme::accent_soft()
+                } else {
+                    theme::hover()
+                })
+            })
+            .child(self.cover_with_play_marked(
+                &cover_key,
+                28.,
+                cover.as_deref(),
+                active.then_some(playing),
+                cx,
+                move |this, cx| {
+                    this.session.update(cx, |session, cx| {
+                        session.play_track(id, None);
+                        cx.notify();
+                    });
+                },
+            ))
             .child(
                 div()
                     .flex()

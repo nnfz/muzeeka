@@ -54,10 +54,18 @@ pub struct MainWindow {
     pub(crate) hovered_track: Option<TrackId>,
     pub(crate) hovered_ui: Option<SharedString>,
     pub(crate) hovered_cover: Option<SharedString>,
+    pub(crate) selected_tracks: Vec<TrackId>,
+    pub(crate) track_anchor: Option<TrackId>,
+    pub(crate) selected_playlists: Vec<String>,
+    pub(crate) playlist_anchor: Option<String>,
     pub(crate) pressed_ui: Option<SharedString>,
     pub(crate) armed_ui: Option<SharedString>,
     pub(crate) press_at: Option<gpui::Point<Pixels>>,
     pub(crate) item_drag: Option<crate::ui::item_drag::ItemDrag>,
+    /// Bumped when a drop changes the order. Row slide springs carry it in
+    /// their id, so offsets built up during the drag don't replay on top of
+    /// the already reordered layout.
+    pub(crate) reorder_epoch: u32,
     pub(crate) track_scroll: UniformListScrollHandle,
     scroll_saved_y: f32,
     scroll_saved_at: Instant,
@@ -461,10 +469,15 @@ impl MainWindow {
             hovered_track: None,
             hovered_ui: None,
             hovered_cover: None,
+            selected_tracks: Vec::new(),
+            track_anchor: None,
+            selected_playlists: Vec::new(),
+            playlist_anchor: None,
             pressed_ui: None,
             armed_ui: None,
             press_at: None,
             item_drag: None,
+            reorder_epoch: 0,
             track_scroll,
             scroll_saved_y: initial_scroll.unwrap_or(0.),
             scroll_saved_at: Instant::now(),
@@ -1100,6 +1113,15 @@ impl Render for MainWindow {
                     this.close_menu(window, cx);
                 } else if event.keystroke.key == "escape" && this.fullscreen.is_open() {
                     this.close_fullscreen(cx);
+                } else if event.keystroke.key == "escape" && this.clear_selection() {
+                    cx.notify();
+                } else if event.keystroke.key == "a"
+                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                    && !this.fullscreen.is_open()
+                    && this.focus.is_focused(window)
+                {
+                    this.select_all_tracks();
+                    cx.notify();
                 }
             }))
             .on_modifiers_changed(cx.listener(
@@ -1200,6 +1222,10 @@ impl MainWindow {
         self.commit_rename_if_editing(window, cx);
         self.armed_ui = None;
         self.reset_menu_scroll();
+        if !self.selected_tracks.contains(&id) {
+            self.selected_tracks.clear();
+            self.track_anchor = None;
+        }
         self.menu = PopMenu::Track {
             id,
             at,
@@ -1219,6 +1245,10 @@ impl MainWindow {
         self.commit_rename_if_editing(window, cx);
         self.armed_ui = None;
         self.reset_menu_scroll();
+        if !self.selected_playlists.contains(&id) {
+            self.selected_playlists.clear();
+            self.playlist_anchor = None;
+        }
         self.menu = PopMenu::Playlist { id, at };
         window.focus(&self.focus, cx);
         cx.notify();
@@ -1305,6 +1335,7 @@ impl MainWindow {
     ) {
         let previous = self.session.read(cx).view.clone();
         self.swap_view_scroll(&previous, &view, cx);
+        self.clear_selection();
         self.session.update(cx, |session, cx| {
             session.view = view;
             cx.notify();
@@ -1644,7 +1675,7 @@ impl MainWindow {
         let PopMenu::Track { id, at, submenu } = self.menu.clone() else {
             return div().into_any_element();
         };
-        let (path, liked, open_playlist, targets) = {
+        let (path, open_playlist, targets) = {
             let session = self.session.read(cx);
             let track = session.track(id);
             let open_playlist = match &session.view {
@@ -1659,7 +1690,6 @@ impl MainWindow {
                 .collect::<Vec<_>>();
             (
                 track.map(|track| track.path.clone()).unwrap_or_default(),
-                track.map(|track| track.liked).unwrap_or(false),
                 open_playlist,
                 targets,
             )
@@ -1671,6 +1701,13 @@ impl MainWindow {
                 .iter()
                 .any(|playlist| &playlist.id == playlist_id && playlist.track_ids.contains(&id))
         });
+        let ids = self.selection_for(id);
+        let many = ids.len() > 1;
+        let liked = {
+            let session = self.session.read(cx);
+            ids.iter()
+                .all(|track| session.track(*track).is_some_and(|track| track.liked))
+        };
         let like_label = if liked {
             "Remove from Liked"
         } else {
@@ -1697,8 +1734,11 @@ impl MainWindow {
                 crate::ui::menu::Tone::Normal,
                 "Properties",
                 cx,
-                move |this, window, cx| {
-                    this.open_properties(vec![id], window, cx);
+                {
+                    let ids = ids.clone();
+                    move |this, window, cx| {
+                        this.open_properties(ids.clone(), window, cx);
+                    }
                 },
             ),
             self.bind_menu(
@@ -1725,12 +1765,19 @@ impl MainWindow {
                 crate::ui::menu::Tone::Normal,
                 like_label,
                 cx,
-                move |this, window, cx| {
-                    this.session.update(cx, |session, cx| {
-                        session.toggle_like(id);
-                        cx.notify();
-                    });
-                    this.close_menu(window, cx);
+                {
+                    let ids = ids.clone();
+                    move |this, window, cx| {
+                        this.session.update(cx, |session, cx| {
+                            for track in &ids {
+                                if session.track(*track).is_some_and(|t| t.liked == liked) {
+                                    session.toggle_like(*track);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        this.close_menu(window, cx);
+                    }
                 },
             ),
         ];
@@ -1738,14 +1785,25 @@ impl MainWindow {
             items.push(self.bind_menu(
                 "track-delete",
                 crate::ui::menu::Tone::Danger,
-                "Delete",
+                if many {
+                    format!("Delete {} tracks", ids.len())
+                } else {
+                    "Delete".to_string()
+                },
                 cx,
-                move |this, window, cx| {
-                    this.session.update(cx, |session, cx| {
-                        session.remove_from_playlist(&playlist_id, id);
-                        cx.notify();
-                    });
-                    this.close_menu(window, cx);
+                {
+                    let ids = ids.clone();
+                    move |this, window, cx| {
+                        this.session.update(cx, |session, cx| {
+                            for track in &ids {
+                                session.remove_from_playlist(&playlist_id, *track);
+                            }
+                            cx.notify();
+                        });
+                        this.selected_tracks.clear();
+                        this.track_anchor = None;
+                        this.close_menu(window, cx);
+                    }
                 },
             ));
         }
@@ -1757,6 +1815,7 @@ impl MainWindow {
             .into_iter()
             .map(|(playlist_id, name)| {
                 let label = name.clone();
+                let ids = ids.clone();
                 self.bind_menu(
                     format!("track-add|{playlist_id}"),
                     crate::ui::menu::Tone::Normal,
@@ -1764,7 +1823,11 @@ impl MainWindow {
                     cx,
                     move |this, window, cx| {
                         this.session.update(cx, |session, cx| {
-                            if !session.add_to_playlist(&playlist_id, id) {
+                            let added = ids
+                                .iter()
+                                .filter(|track| session.add_to_playlist(&playlist_id, **track))
+                                .count();
+                            if added == 0 {
                                 session.push_notice(format!("Already in {name}"));
                             }
                             cx.notify();
@@ -1794,6 +1857,28 @@ impl MainWindow {
         let PopMenu::Playlist { id, .. } = self.menu.clone() else {
             return div().into_any_element();
         };
+        let group = self.playlist_group(&id, cx);
+        if group.len() > 1 {
+            let label = format!("Delete {} playlists", group.len());
+            let items = vec![self.bind_menu(
+                "playlist-delete-many",
+                crate::ui::menu::Tone::Danger,
+                label,
+                cx,
+                move |this, window, cx| {
+                    this.session.update(cx, |session, cx| {
+                        for playlist in &group {
+                            session.delete_playlist(playlist);
+                        }
+                        cx.notify();
+                    });
+                    this.selected_playlists.clear();
+                    this.playlist_anchor = None;
+                    this.close_menu(window, cx);
+                },
+            )];
+            return self.menu_frame("playlist-menu", Scroller::Menu, 200., items, window, cx);
+        }
         let (mix_mode, has_cover) = {
             let session = self.session.read(cx);
             let playlist = session.playlists.iter().find(|playlist| playlist.id == id);

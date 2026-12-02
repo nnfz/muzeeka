@@ -53,6 +53,16 @@ pub fn accent_soft() -> Rgba {
     mix(bg_surface(), accent(), ACCENT_SOFT_ALPHA)
 }
 
+/// Selection is neutral and outlined, so it never reads as the accent-filled
+/// current row.
+pub fn selection_bg() -> Rgba {
+    rgb(0x181818)
+}
+
+pub fn selection_border() -> Rgba {
+    rgba(0xffffff59)
+}
+
 const FLASH_PEAK: f32 = 0.22;
 
 pub fn flash_wash(base: Rgba, amount: f32) -> Rgba {

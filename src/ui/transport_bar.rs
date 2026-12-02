@@ -119,6 +119,7 @@ impl MainWindow {
                         .current_track()
                         .map(|track| crate::ui::item_drag::TrackDrag {
                             ids: vec![track.id],
+                            grabbed: track.id,
                             source,
                             paths: vec![std::path::PathBuf::from(crate::ui::menu::file_on_disk(
                                 &track.path,

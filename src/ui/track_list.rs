@@ -32,14 +32,86 @@ pub(crate) struct ListedTracks {
     sort: Option<session::Sort>,
     epoch: u64,
     indexes: Arc<Vec<usize>>,
-    queue: Arc<Vec<TrackId>>,
+    pub(crate) queue: Arc<Vec<TrackId>>,
 }
 
 impl MainWindow {
-    pub(crate) fn visible_row(&self, id: TrackId) -> Option<usize> {
-        self.listed
-            .as_ref()
-            .and_then(|listed| listed.queue.iter().position(|row| *row == id))
+    /// Tracks an action on `id` applies to: the whole selection when `id` is
+    /// part of it, otherwise just `id`. Kept in list order.
+    pub(crate) fn selection_for(&self, id: TrackId) -> Vec<TrackId> {
+        if self.selected_tracks.len() < 2 || !self.selected_tracks.contains(&id) {
+            return vec![id];
+        }
+        match &self.listed {
+            Some(listed) => listed
+                .queue
+                .iter()
+                .copied()
+                .filter(|row| self.selected_tracks.contains(row))
+                .collect(),
+            None => self.selected_tracks.clone(),
+        }
+    }
+
+    /// Ctrl/Cmd toggles one track, Shift selects the range from the anchor.
+    /// Returns false for a plain click, which the caller treats as "play".
+    fn select_track_click(&mut self, id: TrackId, modifiers: gpui::Modifiers) -> bool {
+        let toggle = modifiers.control || modifiers.platform;
+        if modifiers.shift {
+            let range = {
+                let Some(listed) = self.listed.as_ref() else {
+                    return false;
+                };
+                let anchor = self
+                    .track_anchor
+                    .filter(|anchor| listed.queue.contains(anchor))
+                    .unwrap_or(id);
+                let (Some(from), Some(to)) = (
+                    listed.queue.iter().position(|row| *row == anchor),
+                    listed.queue.iter().position(|row| *row == id),
+                ) else {
+                    return false;
+                };
+                listed.queue[from.min(to)..=from.max(to)].to_vec()
+            };
+            if toggle {
+                for track in range {
+                    if !self.selected_tracks.contains(&track) {
+                        self.selected_tracks.push(track);
+                    }
+                }
+            } else {
+                self.selected_tracks = range;
+            }
+            self.track_anchor.get_or_insert(id);
+            return true;
+        }
+        if toggle {
+            if let Some(at) = self.selected_tracks.iter().position(|row| *row == id) {
+                self.selected_tracks.remove(at);
+            } else {
+                self.selected_tracks.push(id);
+            }
+            self.track_anchor = Some(id);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn select_all_tracks(&mut self) {
+        if let Some(listed) = &self.listed {
+            self.selected_tracks = listed.queue.as_ref().clone();
+        }
+    }
+
+    /// Drops both the track and the playlist selection; true if anything was selected.
+    pub(crate) fn clear_selection(&mut self) -> bool {
+        let had = !self.selected_tracks.is_empty() || !self.selected_playlists.is_empty();
+        self.selected_tracks.clear();
+        self.selected_playlists.clear();
+        self.track_anchor = None;
+        self.playlist_anchor = None;
+        had
     }
 
     pub(crate) fn track_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -441,7 +513,7 @@ impl MainWindow {
             let scroll = -self.track_scroll.0.borrow().base_handle.offset().y.as_f32();
             self.item_drag
                 .as_ref()
-                .map(|drag| drag.hold_y(scroll))
+                .map(|drag| drag.track_lift_y(index, scroll))
                 .unwrap_or(0.)
         });
         let reorder_px = held.unwrap_or_else(|| {
@@ -451,6 +523,19 @@ impl MainWindow {
                 .unwrap_or(0.)
         });
         let export_path = std::path::PathBuf::from(crate::ui::menu::file_on_disk(&track.path));
+        let drag_ids = self.selection_for(id);
+        let drag_paths = if drag_ids.len() > 1 {
+            let session = self.session.read(cx);
+            drag_ids
+                .iter()
+                .filter_map(|track| session.track(*track))
+                .map(|track| std::path::PathBuf::from(crate::ui::menu::file_on_disk(&track.path)))
+                .collect()
+        } else {
+            vec![export_path]
+        };
+        let selected = self.selected_tracks.contains(&id);
+
         let is_playing = current && playing;
         let liked = track.liked;
         let group = SharedString::from(format!("row-{}", id.0));
@@ -461,11 +546,13 @@ impl MainWindow {
         let flash = self.found_flash_amount(id, cx.reduce_motion());
         let row_base = if current {
             theme::accent_soft()
+        } else if selected {
+            theme::selection_bg()
         } else {
             theme::bg_surface()
         };
         let row_color = theme::flash_wash(row_base, flash);
-        let lit = current || flash > 0.0;
+        let lit = current || selected || flash > 0.0;
         let hover_entity = cx.entity().clone();
 
         let row = div()
@@ -479,9 +566,10 @@ impl MainWindow {
                 lifted,
                 shift,
                 reorder_px,
-                SharedString::from(format!("track-slide-{}", id.0)),
+                SharedString::from(format!("track-slide-{}-{}", id.0, self.reorder_epoch)),
                 div()
                     .id(row_id)
+                    .relative()
                     .w_full()
                     .h_full()
                     .group(group.clone())
@@ -522,9 +610,10 @@ impl MainWindow {
                     )
                     .on_drag(
                         crate::ui::item_drag::TrackDrag {
-                            ids: vec![id],
+                            ids: drag_ids,
+                            grabbed: id,
                             source,
-                            paths: vec![export_path],
+                            paths: drag_paths,
                             from_bar: false,
                         },
                         crate::ui::item_drag::spawn_track_ghost(),
@@ -532,10 +621,16 @@ impl MainWindow {
                     .external_drag_payload(crate::ui::item_drag::file_drag_payload)
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                        cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
                             if !this.armed(&play_id) {
                                 return;
                             }
+                            if this.select_track_click(id, event.modifiers) {
+                                cx.notify();
+                                return;
+                            }
+                            this.selected_tracks.clear();
+                            this.track_anchor = None;
                             let queue = queue.as_ref().clone();
                             this.session.update(cx, |session, cx| {
                                 session.play(id, queue);
@@ -613,6 +708,7 @@ impl MainWindow {
                             )
                     })
                     .child(self.duration_cell(like_id, liked, id, track.duration, cx))
+                    .when(selected, |row| row.child(selection_ring()))
                     .with_spring(
                         SharedString::from(format!("track-hover-{}", id.0)),
                         MainWindow::smooth_spring(hovered && !lit),
@@ -1009,6 +1105,20 @@ fn slide_box(
             )
             .into_any_element()
     }
+}
+
+/// Outline over a Ctrl/Shift-selected row. Inset so neighbours stay separate.
+pub(crate) fn selection_ring() -> AnyElement {
+    div()
+        .absolute()
+        .top(px(1.))
+        .bottom(px(1.))
+        .left(px(0.))
+        .right(px(0.))
+        .rounded_md()
+        .border_1()
+        .border_color(theme::selection_border())
+        .into_any_element()
 }
 
 fn gap_spacer() -> AnyElement {

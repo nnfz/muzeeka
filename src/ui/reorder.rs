@@ -73,6 +73,7 @@ pub(crate) fn stabilize_slot(
     next
 }
 
+#[cfg(test)]
 pub(crate) fn single_row_shift(row: usize, from: usize, slot: usize) -> i32 {
     let removed_before = usize::from(from < slot);
     let dest = slot.saturating_sub(removed_before);
@@ -84,6 +85,45 @@ pub(crate) fn single_row_shift(row: usize, from: usize, slot: usize) -> i32 {
     new_index as i32 - row as i32
 }
 
+/// How far a row that is not being dragged moves when the sorted `moving`
+/// rows are lifted out and dropped at boundary `slot`.
+pub(crate) fn group_row_shift(row: usize, moving: &[usize], slot: usize) -> i32 {
+    if moving.is_empty() || moving.contains(&row) {
+        return 0;
+    }
+    let before_row = moving.iter().filter(|m| **m < row).count();
+    let before_slot = moving.iter().filter(|m| **m < slot).count();
+    let dest = slot - before_slot;
+    let rank = row - before_row;
+    let new_index = if rank < dest {
+        rank
+    } else {
+        rank + moving.len()
+    };
+    new_index as i32 - row as i32
+}
+
+/// Rows from `row` to where it sits when the dragged rows are packed into one
+/// stack around the grabbed row `grab`. Both must be in sorted `moving`.
+pub(crate) fn stack_offset(row: usize, moving: &[usize], grab: usize) -> i32 {
+    let (Some(rank), Some(grab_rank)) = (
+        moving.iter().position(|m| *m == row),
+        moving.iter().position(|m| *m == grab),
+    ) else {
+        return 0;
+    };
+    rank as i32 - grab_rank as i32 + grab as i32 - row as i32
+}
+
+pub(crate) fn index_after_group(row: usize, moving: &[usize], slot: usize, count: usize) -> usize {
+    if count == 0 || row >= count {
+        return row.min(count.saturating_sub(1));
+    }
+    let shifted = row as i32 + group_row_shift(row, moving, slot);
+    shifted.clamp(0, count as i32 - 1) as usize
+}
+
+#[cfg(test)]
 pub(crate) fn index_after_move(row: usize, from: usize, slot: usize, count: usize) -> usize {
     if count == 0 || from >= count || row >= count {
         return row.min(count.saturating_sub(1));
@@ -125,9 +165,53 @@ pub(crate) fn playlist_slot(
 #[cfg(test)]
 mod tests {
     use super::{
-        index_after_move, playlist_slot, reorder_at_boundary, single_row_shift, slot_from_y,
-        stabilize_slot,
+        group_row_shift, index_after_move, playlist_slot, reorder_at_boundary, single_row_shift,
+        slot_from_y, stabilize_slot, stack_offset,
     };
+
+    #[test]
+    fn group_shift_matches_the_reordered_indexes() {
+        let count = 6usize;
+        for mask in 1u32..(1 << count) {
+            let moving: Vec<usize> = (0..count).filter(|i| mask >> i & 1 == 1).collect();
+            for slot in 0..=count {
+                let ids: Vec<usize> = (0..count).collect();
+                let next = reorder_at_boundary(&ids, &moving, slot);
+                for row in (0..count).filter(|r| !moving.contains(r)) {
+                    let expected = next.iter().position(|id| *id == row).unwrap();
+                    assert_eq!(
+                        row as i32 + group_row_shift(row, &moving, slot),
+                        expected as i32,
+                        "row {row} moving {moving:?} slot {slot}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn group_shift_of_one_row_is_the_single_shift() {
+        for from in 0..5 {
+            for slot in 0..=5 {
+                for row in (0..5).filter(|r| *r != from) {
+                    assert_eq!(
+                        group_row_shift(row, &[from], slot),
+                        single_row_shift(row, from, slot)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_packs_the_group_around_the_grabbed_row() {
+        let moving = [1, 4, 5];
+        assert_eq!(stack_offset(4, &moving, 4), 0);
+        assert_eq!(stack_offset(1, &moving, 4), 2);
+        assert_eq!(stack_offset(5, &moving, 4), 0);
+        assert_eq!(stack_offset(1, &moving, 1), 0);
+        assert_eq!(stack_offset(4, &moving, 1), -2);
+    }
 
     #[test]
     fn moving_a_row_down_accounts_for_the_hole_it_left() {

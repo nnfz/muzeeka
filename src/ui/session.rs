@@ -914,7 +914,17 @@ impl Session {
 
     pub(crate) fn spot_for_track(&self, id: TrackId) -> Option<TrackSpot> {
         self.track(id)?;
-        Some(self.spot_in_open_view(id))
+        let spot = self.spot_in_open_view(id);
+        if spot.view == LibraryView::All {
+            if let Some((playlist_id, playlist_name)) = self.playlist_home(id, None) {
+                return Some(TrackSpot {
+                    track_id: id,
+                    view: LibraryView::Playlist(playlist_id),
+                    playlist_name,
+                });
+            }
+        }
+        Some(spot)
     }
 
     pub(crate) fn playlists_to_flash(&self, id: TrackId) -> Vec<String> {
@@ -3797,12 +3807,12 @@ mod tests {
     }
 
     #[test]
-    fn search_spot_stays_in_the_open_view_and_play_starts_in_the_playlist() {
+    fn search_spot_prefers_a_playlist_over_all_tracks_and_play_starts_in_the_playlist() {
         let mut session = Session::preview();
         session.view = LibraryView::All;
         let spot = session.spot_for_track(TrackId(5)).expect("track");
-        assert_eq!(spot.view, LibraryView::All);
-        assert_eq!(spot.playlist_name, "All tracks");
+        assert_eq!(spot.view, LibraryView::Playlist("night".into()));
+        assert_eq!(spot.playlist_name, "Night Drive");
 
         session.view = LibraryView::Playlist("night".into());
         let here = session.spot_for_track(TrackId(5)).expect("track");
@@ -3811,13 +3821,13 @@ mod tests {
 
         session.view = LibraryView::Playlist("focus".into());
         let missing = session.spot_for_track(TrackId(0)).expect("track");
-        assert_eq!(missing.view, LibraryView::All);
+        assert_eq!(missing.view, LibraryView::Playlist("night".into()));
 
         session.view = LibraryView::Liked;
         let liked = session.spot_for_track(TrackId(0)).expect("track");
         assert_eq!(liked.view, LibraryView::Liked);
         let not_liked = session.spot_for_track(TrackId(1)).expect("track");
-        assert_eq!(not_liked.view, LibraryView::All);
+        assert_eq!(not_liked.view, LibraryView::Playlist("night".into()));
 
         assert_eq!(
             session.playlists_to_flash(TrackId(5)),

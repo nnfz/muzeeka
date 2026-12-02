@@ -328,6 +328,21 @@ impl MainWindow {
         cx: &mut Context<Self>,
         on_play: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> AnyElement {
+        self.cover_with_play_marked(key, size, cover, None, cx, on_play)
+    }
+
+    /// `mark` is `Some(playing)` for the current track: the cover stays dimmed
+    /// and shows the equalizer (or pause) until hover swaps it for the play icon.
+    pub(crate) fn cover_with_play_marked(
+        &self,
+        key: &str,
+        size: f32,
+        cover: Option<&std::path::Path>,
+        mark: Option<bool>,
+        cx: &mut Context<Self>,
+        on_play: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let reduce_motion = cx.reduce_motion();
         let hover_id = SharedString::from(format!("track-cover-{key}"));
         let hovered = self.item_drag.is_none() && self.hovered_cover.as_ref() == Some(&hover_id);
         let play_id = SharedString::from(format!("track-cover-play-{key}"));
@@ -380,19 +395,42 @@ impl MainWindow {
                         Self::smooth_spring(hovered),
                         move |overlay, phase| {
                             let t = phase.0.clamp(0.0, 1.0);
-                            overlay.bg(gpui::rgba(0x000000b0).opacity(t)).child(
-                                div()
-                                    .size(px(play_size))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon_scaled(
-                                        icons::PLAY,
-                                        theme::white().opacity(t),
-                                        px(play_size),
-                                        0.92 + 0.08 * t,
-                                    )),
-                            )
+                            let dim = if mark.is_some() { 1.0 } else { t };
+                            overlay
+                                .bg(gpui::rgba(0x000000b0).opacity(dim))
+                                .when_some(mark, |overlay, playing| {
+                                    overlay.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(1.0 - t)
+                                            .child(if playing {
+                                                crate::ui::track_list::eq_bars(
+                                                    "search-eq",
+                                                    reduce_motion,
+                                                )
+                                            } else {
+                                                icon(icons::PAUSE, theme::accent(), px(12.))
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .size(px(play_size))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon_scaled(
+                                            icons::PLAY,
+                                            theme::white().opacity(t),
+                                            px(play_size),
+                                            0.92 + 0.08 * t,
+                                        )),
+                                )
                         },
                     )
             })
@@ -540,11 +578,10 @@ impl MainWindow {
     ) -> Vec<AnyElement> {
         let can_reorder = playlists.len() > 1;
         let renaming = self.renaming_id().map(str::to_owned);
-        let slide_from = self
+        let sliding = self
             .item_drag
             .as_ref()
-            .and_then(|drag| drag.playlist_id())
-            .and_then(|id| playlists.iter().position(|playlist| playlist.id == id));
+            .is_some_and(|drag| drag.playlist_ids().is_some());
         let slide_count = playlists.len();
         let current = self.session.read(cx).current;
         range
@@ -564,7 +601,7 @@ impl MainWindow {
                     bars_id,
                     can_reorder,
                     renaming.as_deref(),
-                    slide_from,
+                    sliding,
                     slide_count,
                     !lifted,
                     cx,
@@ -581,13 +618,18 @@ impl MainWindow {
         bars_id: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let (index, offset_y) = {
+        let (indexes, offset_y) = {
             let drag = self.item_drag.as_ref()?;
-            let id = drag.playlist_id()?;
-            if !drag.lifts_playlist(id) {
+            let ids = drag.playlist_ids()?;
+            if !drag.lifts_playlist(ids.first()?) {
                 return None;
             }
-            let index = playlists.iter().position(|playlist| playlist.id == id)?;
+            let indexes: Vec<usize> = playlists
+                .iter()
+                .enumerate()
+                .filter(|(_, playlist)| ids.contains(&playlist.id))
+                .map(|(index, _)| index)
+                .collect();
             let offset_y = self
                 .sidebar_scroll
                 .0
@@ -596,46 +638,49 @@ impl MainWindow {
                 .offset()
                 .y
                 .as_f32();
-            (index, offset_y)
+            (indexes, offset_y)
         };
-        let playlist = playlists.get(index)?.clone();
-        let playing = self
-            .session
-            .read(cx)
-            .current
-            .is_some_and(|id| playlist.track_ids.contains(&id));
+        if indexes.is_empty() {
+            return None;
+        }
         let can_reorder = playlists.len() > 1;
         let renaming = self.renaming_id().map(str::to_owned);
-        let slide_from = self
-            .item_drag
-            .as_ref()
-            .and_then(|drag| drag.playlist_id())
-            .and_then(|id| playlists.iter().position(|playlist| playlist.id == id));
         let slot_h = playlist_slot_h(density);
-        let top = PLAYLIST_LIST_PAD_TOP + index as f32 * slot_h + offset_y;
-        let slot = self.playlist_slot(
-            index,
-            playlist,
-            view,
-            density,
-            playing,
-            bars_id,
-            can_reorder,
-            renaming.as_deref(),
-            slide_from,
-            playlists.len(),
-            true,
-            cx,
-        );
-        Some(
-            div()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .top(px(top))
-                .child(slot)
-                .into_any_element(),
-        )
+        let mut layer = div().absolute().left(px(0.)).right(px(0.)).top(px(0.));
+        for index in indexes {
+            let Some(playlist) = playlists.get(index).cloned() else {
+                continue;
+            };
+            let playing = self
+                .session
+                .read(cx)
+                .current
+                .is_some_and(|id| playlist.track_ids.contains(&id));
+            let top = PLAYLIST_LIST_PAD_TOP + index as f32 * slot_h + offset_y;
+            let slot = self.playlist_slot(
+                index,
+                playlist,
+                view,
+                density,
+                playing,
+                bars_id,
+                can_reorder,
+                renaming.as_deref(),
+                true,
+                playlists.len(),
+                true,
+                cx,
+            );
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .top(px(top))
+                    .child(slot),
+            );
+        }
+        Some(layer.into_any_element())
     }
 
     fn playlist_slot(
@@ -648,7 +693,7 @@ impl MainWindow {
         bars_id: Option<&str>,
         can_reorder: bool,
         renaming: Option<&str>,
-        slide_from: Option<usize>,
+        sliding: bool,
         slide_count: usize,
         show_face: bool,
         cx: &mut Context<Self>,
@@ -680,16 +725,17 @@ impl MainWindow {
         let held = lifted.then(|| {
             self.item_drag
                 .as_ref()
-                .map(|drag| drag.hold_y(-scroll))
+                .map(|drag| drag.playlist_lift_y(index, playlist_slot_h(density), -scroll))
                 .unwrap_or(0.)
         });
         let delta = held.unwrap_or_else(|| {
-            slide_from
-                .and_then(|from| {
+            sliding
+                .then(|| {
                     self.item_drag
                         .as_ref()
-                        .map(|drag| drag.playlist_slide(index, slide_count, from))
+                        .map(|drag| drag.playlist_slide(index, slide_count))
                 })
+                .flatten()
                 .unwrap_or(0.)
         });
         let slot_h = playlist_slot_h(density);
@@ -699,8 +745,11 @@ impl MainWindow {
             theme::text()
         };
         let flash = self.found_playlist_flash_amount(&playlist.id, cx.reduce_motion());
+        let selected = self.selected_playlists.contains(&playlist.id);
         let row_base = if active {
             theme::accent_soft()
+        } else if selected {
+            theme::selection_bg()
         } else {
             theme::bg_surface()
         };
@@ -737,7 +786,7 @@ impl MainWindow {
                     .overflow_hidden()
                     .px(px(8.))
             })
-            .when(active || flash > 0.0, |row| row.bg(row_color))
+            .when(active || selected || flash > 0.0, |row| row.bg(row_color))
             .on_hover(Self::hover_listener(element_id.clone(), cx))
             .on_mouse_down(
                 MouseButton::Left,
@@ -753,9 +802,13 @@ impl MainWindow {
             )
             .when(can_drag, {
                 let drag_id = id.clone();
+                let drag_ids = self.playlist_group(&id, cx);
                 move |row| {
                     row.on_drag(
-                        crate::ui::item_drag::PlaylistDrag { id: drag_id },
+                        crate::ui::item_drag::PlaylistDrag {
+                            ids: drag_ids,
+                            grabbed: drag_id,
+                        },
                         crate::ui::item_drag::spawn_playlist_ghost(),
                     )
                 }
@@ -764,8 +817,12 @@ impl MainWindow {
                 MouseButton::Left,
                 cx.listener({
                     let element_id = element_id.clone();
-                    move |this, _: &gpui::MouseUpEvent, window, cx| {
+                    move |this, event: &gpui::MouseUpEvent, window, cx| {
                         if !this.armed(&element_id) {
+                            return;
+                        }
+                        if this.select_playlist_click(&id, event.modifiers, cx) {
+                            cx.notify();
                             return;
                         }
                         this.select_view(LibraryView::Playlist(id.clone()), window, cx);
@@ -887,18 +944,21 @@ impl MainWindow {
                     )
                 },
             )
+            .when(selected, |row| {
+                row.child(crate::ui::track_list::selection_ring())
+            })
             .with_spring(
                 SharedString::from(format!("{element_id}-hover")),
                 Self::smooth_spring(hovered && !drop_here),
                 move |row, phase| {
-                    if active || flash > 0.0 {
+                    if active || selected || flash > 0.0 {
                         row
                     } else {
                         row.bg(theme::hover().opacity(phase.0))
                     }
                 },
             );
-        let slide_id = SharedString::from(format!("{element_id}-slide"));
+        let slide_id = SharedString::from(format!("{element_id}-slide-{}", self.reorder_epoch));
         div()
             .relative()
             .w_full()
@@ -953,11 +1013,79 @@ impl MainWindow {
     ) {
         let previous = self.session.read(cx).view.clone();
         self.swap_view_scroll(&previous, &view, cx);
+        self.clear_selection();
         self.session.update(cx, |session, cx| {
             session.view = view;
             cx.notify();
         });
         self.focus.focus(window, cx);
+    }
+
+    /// Playlists an action on `id` applies to: the selection when `id` is part
+    /// of it, otherwise just `id`. Kept in sidebar order.
+    pub(crate) fn playlist_group(&self, id: &str, cx: &gpui::App) -> Vec<String> {
+        if self.selected_playlists.len() < 2 || !self.selected_playlists.iter().any(|p| p == id) {
+            return vec![id.to_string()];
+        }
+        self.session
+            .read(cx)
+            .playlists
+            .iter()
+            .filter(|playlist| self.selected_playlists.contains(&playlist.id))
+            .map(|playlist| playlist.id.clone())
+            .collect()
+    }
+
+    /// Ctrl/Cmd toggles one playlist, Shift selects the range from the anchor.
+    /// Returns false for a plain click, which opens the playlist.
+    fn select_playlist_click(
+        &mut self,
+        id: &str,
+        modifiers: gpui::Modifiers,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let toggle = modifiers.control || modifiers.platform;
+        if modifiers.shift {
+            let range = {
+                let session = self.session.read(cx);
+                let at = |key: &str| session.playlists.iter().position(|p| p.id == key);
+                let anchor = self
+                    .playlist_anchor
+                    .clone()
+                    .filter(|anchor| at(anchor).is_some())
+                    .unwrap_or_else(|| id.to_string());
+                let (Some(from), Some(to)) = (at(&anchor), at(id)) else {
+                    return false;
+                };
+                session.playlists[from.min(to)..=from.max(to)]
+                    .iter()
+                    .map(|playlist| playlist.id.clone())
+                    .collect::<Vec<_>>()
+            };
+            if toggle {
+                for playlist in range {
+                    if !self.selected_playlists.contains(&playlist) {
+                        self.selected_playlists.push(playlist);
+                    }
+                }
+            } else {
+                self.selected_playlists = range;
+            }
+            if self.playlist_anchor.is_none() {
+                self.playlist_anchor = Some(id.to_string());
+            }
+            return true;
+        }
+        if toggle {
+            if let Some(at) = self.selected_playlists.iter().position(|p| p == id) {
+                self.selected_playlists.remove(at);
+            } else {
+                self.selected_playlists.push(id.to_string());
+            }
+            self.playlist_anchor = Some(id.to_string());
+            return true;
+        }
+        false
     }
 }
 

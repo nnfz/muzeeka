@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{
@@ -25,6 +26,8 @@ const AUTOSCROLL_MAX: f32 = 18.;
 #[derive(Clone)]
 pub(crate) struct TrackDrag {
     pub ids: Vec<TrackId>,
+    /// The row the pointer picked up; the rest of a group packs around it.
+    pub grabbed: TrackId,
     pub source: LibraryView,
     pub paths: Vec<PathBuf>,
     pub from_bar: bool,
@@ -32,7 +35,8 @@ pub(crate) struct TrackDrag {
 
 #[derive(Clone)]
 pub(crate) struct PlaylistDrag {
-    pub id: String,
+    pub ids: Vec<String>,
+    pub grabbed: String,
 }
 
 enum DragKind {
@@ -41,7 +45,7 @@ enum DragKind {
         source: LibraryView,
     },
     Playlist {
-        id: String,
+        ids: Vec<String>,
     },
 }
 
@@ -55,7 +59,9 @@ pub(crate) struct ItemDrag {
     floating: bool,
     copy: bool,
     track_slot: Option<usize>,
-    track_from: Option<usize>,
+    /// Sorted rows of the dragged items, and the row that was grabbed.
+    rows: Vec<usize>,
+    grab: Option<usize>,
     playlist_slot: Option<usize>,
     playlist_slots: Vec<f32>,
     playlist_target: Option<String>,
@@ -73,16 +79,17 @@ impl ItemDrag {
             floating: false,
             copy: false,
             track_slot: None,
-            track_from: None,
+            rows: Vec::new(),
+            grab: None,
             playlist_slot: None,
             playlist_slots: Vec::new(),
             playlist_target: None,
         }
     }
 
-    fn playlist(id: String) -> Self {
+    fn playlist(ids: Vec<String>) -> Self {
         Self {
-            kind: DragKind::Playlist { id },
+            kind: DragKind::Playlist { ids },
             pointer: point(px(0.), px(0.)),
             anchor: point(px(0.), px(0.)),
             anchor_scroll: 0.,
@@ -91,7 +98,8 @@ impl ItemDrag {
             floating: false,
             copy: false,
             track_slot: None,
-            track_from: None,
+            rows: Vec::new(),
+            grab: None,
             playlist_slot: None,
             playlist_slots: Vec::new(),
             playlist_target: None,
@@ -114,33 +122,46 @@ impl ItemDrag {
         if !self.shown || self.floating || self.copy {
             return 0;
         }
-        let (Some(slot), Some(from)) = (self.track_slot, self.track_from) else {
+        let Some(slot) = self.track_slot else {
             return 0;
         };
-        if row == from {
-            return 0;
-        }
-        crate::ui::reorder::single_row_shift(row, from, slot)
+        crate::ui::reorder::group_row_shift(row, &self.rows, slot)
     }
 
-    pub(crate) fn playlist_id(&self) -> Option<&str> {
+    /// Offset of a lifted row from its resting place: the pointer's travel plus
+    /// the pull that packs a group into one stack around the grabbed row.
+    pub(crate) fn track_lift_y(&self, row: usize, scroll: f32) -> f32 {
+        let stack = self.grab.map_or(0, |grab| {
+            crate::ui::reorder::stack_offset(row, &self.rows, grab)
+        });
+        self.hold_y(scroll) + stack as f32 * TRACK_ROW_H
+    }
+
+    pub(crate) fn playlist_ids(&self) -> Option<&[String]> {
         match &self.kind {
-            DragKind::Playlist { id } => Some(id.as_str()),
+            DragKind::Playlist { ids } => Some(ids.as_slice()),
             DragKind::Tracks { .. } => None,
         }
     }
 
-    pub(crate) fn playlist_slide(&self, index: usize, count: usize, from: usize) -> f32 {
+    pub(crate) fn playlist_lift_y(&self, index: usize, slot_h: f32, scroll: f32) -> f32 {
+        let stack = self.grab.map_or(0, |grab| {
+            crate::ui::reorder::stack_offset(index, &self.rows, grab)
+        });
+        self.hold_y(scroll) + stack as f32 * slot_h
+    }
+
+    pub(crate) fn playlist_slide(&self, index: usize, count: usize) -> f32 {
         if !self.shown || !self.is_playlist() || self.playlist_slots.len() != count {
             return 0.;
         }
         let Some(slot) = self.playlist_slot else {
             return 0.;
         };
-        if index >= count || from >= count || index == from {
+        if index >= count || self.rows.contains(&index) {
             return 0.;
         }
-        let to = crate::ui::reorder::index_after_move(index, from, slot, count);
+        let to = crate::ui::reorder::index_after_group(index, &self.rows, slot, count);
         self.playlist_slots
             .get(to)
             .copied()
@@ -149,7 +170,8 @@ impl ItemDrag {
     }
 
     pub(crate) fn lifts_playlist(&self, id: &str) -> bool {
-        self.shown && matches!(&self.kind, DragKind::Playlist { id: dragged } if dragged == id)
+        self.shown
+            && matches!(&self.kind, DragKind::Playlist { ids } if ids.iter().any(|dragged| dragged == id))
     }
 
     pub(crate) fn hold_y(&self, scroll: f32) -> f32 {
@@ -164,8 +186,8 @@ impl ItemDrag {
         matches!(&self.kind, DragKind::Tracks { ids: dragged, .. } if dragged == ids)
     }
 
-    fn same_playlist(&self, id: &str) -> bool {
-        matches!(&self.kind, DragKind::Playlist { id: dragged } if dragged == id)
+    fn same_playlist(&self, ids: &[String]) -> bool {
+        matches!(&self.kind, DragKind::Playlist { ids: dragged } if dragged == ids)
     }
 
     fn is_playlist(&self) -> bool {
@@ -266,11 +288,17 @@ impl MainWindow {
         } else {
             self.track_drop_target(position, &dragged.source, copy, prev)
         };
-        let from_row = dragged
-            .ids
-            .first()
-            .copied()
-            .and_then(|id| self.visible_row(id));
+        if self
+            .item_drag
+            .as_ref()
+            .is_some_and(|drag| drag.rows.is_empty())
+        {
+            let (rows, grab) = self.visible_rows(&dragged.ids, dragged.grabbed);
+            if let Some(drag) = self.item_drag.as_mut() {
+                drag.rows = rows;
+                drag.grab = grab;
+            }
+        }
         let track_scroll = self.track_scroll_y();
         if let Some(drag) = self.item_drag.as_mut() {
             if show_now {
@@ -283,8 +311,46 @@ impl MainWindow {
             drag.copy = copy;
             drag.playlist_target = target;
             drag.track_slot = slot;
-            drag.track_from = from_row;
         }
+    }
+
+    fn visible_rows(&self, ids: &[TrackId], grabbed: TrackId) -> (Vec<usize>, Option<usize>) {
+        let Some(listed) = self.listed.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let wanted: HashSet<TrackId> = ids.iter().copied().collect();
+        let mut rows = Vec::new();
+        let mut grab = None;
+        for (row, id) in listed.queue.iter().enumerate() {
+            if wanted.contains(id) {
+                rows.push(row);
+                if *id == grabbed {
+                    grab = Some(row);
+                }
+            }
+        }
+        (rows, grab)
+    }
+
+    fn playlist_rows(
+        &self,
+        ids: &[String],
+        grabbed: &str,
+        cx: &gpui::App,
+    ) -> (Vec<usize>, Option<usize>) {
+        let session = self.session.read(cx);
+        let rows = session
+            .playlists
+            .iter()
+            .enumerate()
+            .filter(|(_, playlist)| ids.contains(&playlist.id))
+            .map(|(index, _)| index)
+            .collect();
+        let grab = session
+            .playlists
+            .iter()
+            .position(|playlist| playlist.id == grabbed);
+        (rows, grab)
     }
 
     pub(crate) fn note_playlist_drag(
@@ -293,16 +359,16 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = event.drag(cx).id.clone();
+        let dragged = event.drag(cx).clone();
         let position = event.event.position;
         let origin = self.press_at.unwrap_or(position);
         let travelled = travelled(origin, position);
         if !self
             .item_drag
             .as_ref()
-            .is_some_and(|drag| drag.same_playlist(&id))
+            .is_some_and(|drag| drag.same_playlist(&dragged.ids))
         {
-            self.item_drag = Some(ItemDrag::playlist(id));
+            self.item_drag = Some(ItemDrag::playlist(dragged.ids.clone()));
         }
         let already_shown = self.item_drag.as_ref().is_some_and(|drag| drag.shown);
         let show_now = !already_shown && travelled >= PLAYLIST_THRESHOLD;
@@ -326,11 +392,18 @@ impl MainWindow {
             None
         };
         let sidebar_scroll = self.sidebar_scroll_y();
+        let (rows, grab) = if show_now {
+            self.playlist_rows(&dragged.ids, &dragged.grabbed, cx)
+        } else {
+            (Vec::new(), None)
+        };
         if let Some(drag) = self.item_drag.as_mut() {
             if show_now {
                 drag.anchor = position;
                 drag.anchor_scroll = sidebar_scroll;
                 drag.playlist_slots = centers;
+                drag.rows = rows;
+                drag.grab = grab;
             }
             drag.pointer = position;
             drag.shown = shown;
@@ -395,6 +468,7 @@ impl MainWindow {
             changed
         });
         if changed {
+            self.reorder_epoch = self.reorder_epoch.wrapping_add(1);
             cx.notify();
         }
     }
@@ -407,20 +481,21 @@ impl MainWindow {
         if !item.shown {
             return;
         }
-        let DragKind::Playlist { id } = item.kind else {
+        let DragKind::Playlist { ids } = item.kind else {
             return;
         };
         let Some(slot) = item.playlist_slot else {
             return;
         };
         let changed = self.session.update(cx, |session, cx| {
-            let changed = session.reorder_playlists(&[id], slot);
+            let changed = session.reorder_playlists(&ids, slot);
             if changed {
                 cx.notify();
             }
             changed
         });
         if changed {
+            self.reorder_epoch = self.reorder_epoch.wrapping_add(1);
             cx.notify();
         }
     }

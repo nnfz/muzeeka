@@ -42,6 +42,10 @@ const BACKGROUND_SCALE: f32 = 0.65;
 const BACKGROUND_OPACITY: f32 = 0.7;
 /// `--blyrics-padding: 2rem`. Two lines leave twice this much air between them.
 const LINE_PAD: f32 = 32.;
+/// Padding of the hover box around a lyric line's own text. The row keeps the
+/// rest of `LINE_PAD`, so line spacing and text position do not change.
+const LINE_HOVER_PAD_X: f32 = 14.;
+const LINE_HOVER_PAD_Y: f32 = 8.;
 const WORD_SPACE_EM: f32 = 0.26;
 
 pub(crate) struct Fullscreen {
@@ -729,7 +733,6 @@ fn word_row(
 ) -> gpui::Div {
     let last = indices.len().saturating_sub(1);
     let row = div()
-        .w_full()
         .flex()
         .flex_row()
         .gap_x(px(font * WORD_SPACE_EM))
@@ -941,7 +944,7 @@ fn text_block(
     align: Align,
 ) -> gpui::Div {
     let rows = resolved_rows(groups.len(), planned);
-    div().w_full().flex().flex_col().children(
+    div().flex().flex_col().children(
         rows.iter()
             .map(|row| word_row(groups, row, view, font, align)),
     )
@@ -966,7 +969,6 @@ fn lyric_line(
         }
     };
     div()
-        .w_full()
         .flex()
         .flex_col()
         .when(matches!(align, Align::Start), |column| column.items_start())
@@ -1899,13 +1901,9 @@ impl MainWindow {
                 let progress = lyrics::break_progress(lines, index, time);
                 let active = current.contains(&index);
                 div()
-                    .w_full()
                     .min_h(px(font * 1.15))
                     .flex()
                     .items_center()
-                    .when(matches!(align, Align::End), |el| el.justify_end())
-                    .when(matches!(align, Align::Center), |el| el.justify_center())
-                    .when(matches!(align, Align::Start), |el| el.justify_start())
                     .with_spring(
                         SharedString::from(format!("fs-line-{}-{index}", id.0)),
                         SpringAnimation::new(SpringConfig::new(170.0, 26.0, 1.0)).to(active),
@@ -1941,20 +1939,18 @@ impl MainWindow {
                 )
                 .into_any_element()
             };
-            let row = div()
+            // The hover box, click target and cursor hug the line's own text. The
+            // row around it keeps the full width and the rest of the padding.
+            let line_box = div()
                 .id(arm_id.clone())
-                .relative()
-                .top(px(-offset))
-                .w_full()
-                .px(px(14.))
-                .py(px(LINE_PAD))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .px(px(LINE_HOVER_PAD_X))
+                .py(px(LINE_HOVER_PAD_Y))
                 .rounded(px(14.))
-                // Off-screen rows keep their layout and the probe still measures
-                // them in prepaint; only their paint is skipped.
-                .when(hidden, |row| row.invisible())
-                .when(right, |row| row.text_right())
-                .when(centered, |row| row.text_center())
-                .child(probe)
+                .when(right, |el| el.text_right())
+                .when(centered, |el| el.text_center())
                 .child(content)
                 .when(seekable, |row| {
                     row.cursor_pointer()
@@ -1983,6 +1979,21 @@ impl MainWindow {
                             }),
                         )
                 });
+            let row = div()
+                .relative()
+                .top(px(-offset))
+                .w_full()
+                .flex()
+                .flex_row()
+                .py(px(LINE_PAD - LINE_HOVER_PAD_Y))
+                .when(matches!(align, Align::Start), |el| el.justify_start())
+                .when(matches!(align, Align::Center), |el| el.justify_center())
+                .when(matches!(align, Align::End), |el| el.justify_end())
+                // Off-screen rows keep their layout and the probe still measures
+                // them in prepaint; only their paint is skipped.
+                .when(hidden, |row| row.invisible())
+                .child(probe)
+                .child(line_box);
             rows.push(row.into_any_element());
         }
         self.fullscreen.groups = groups;
