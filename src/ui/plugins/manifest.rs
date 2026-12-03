@@ -4,20 +4,24 @@ pub const PLAYER_READ: &str = "player:read";
 pub const PLAYER_CONTROL: &str = "player:control";
 pub const LIBRARY_READ: &str = "library:read";
 pub const LIBRARY_WRITE: &str = "library:write";
+pub const LIBRARY_REMOTE: &str = "library:remote";
 pub const AUDIO_DEVICES: &str = "audio:devices";
 pub const AUDIO_OUTPUT: &str = "audio:output";
 pub const HTTP_LISTEN: &str = "http:listen";
 pub const FS_PLUGIN_DIR: &str = "fs:plugin-dir";
+pub const UI_PAGE: &str = "ui:page";
 
 pub const ALL_PERMISSIONS: &[&str] = &[
     PLAYER_READ,
     PLAYER_CONTROL,
     LIBRARY_READ,
     LIBRARY_WRITE,
+    LIBRARY_REMOTE,
     AUDIO_DEVICES,
     AUDIO_OUTPUT,
     HTTP_LISTEN,
     FS_PLUGIN_DIR,
+    UI_PAGE,
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

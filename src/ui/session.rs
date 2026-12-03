@@ -40,6 +40,166 @@ pub struct Playlist {
     pub mix_mode: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct PluginPage {
+    pub id: String,
+    pub name: String,
+    pub icon_svg: Vec<u8>,
+    pub plugin_id: String,
+    pub blocks: Vec<PageBlock>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageAxis {
+    Column,
+    Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageAlign {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageJustify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFill {
+    None,
+    Elevated,
+    Surface,
+    Accent,
+    Soft,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageScroll {
+    None,
+    X,
+    Y,
+}
+
+/// A flex box the host draws with a GPUI `div`. Plugins send this as JSON
+/// because a live GPUI element cannot cross the DLL boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageFrame {
+    pub axis: PageAxis,
+    pub align: PageAlign,
+    pub justify: PageJustify,
+    pub fill: PageFill,
+    pub gap: u16,
+    pub pad: u16,
+    pub radius: u16,
+    pub grow: bool,
+    pub wrap: bool,
+    pub scroll: PageScroll,
+    pub width: Option<u16>,
+    pub height: Option<u16>,
+    pub children: Vec<PageBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageBlock {
+    Heading(String),
+    Text {
+        text: String,
+        muted: bool,
+    },
+    Row {
+        label: String,
+        value: String,
+    },
+    Button {
+        id: String,
+        label: String,
+    },
+    Toggle {
+        id: String,
+        label: String,
+        on: bool,
+    },
+    Div(PageFrame),
+    Svg {
+        data: Vec<u8>,
+        size: u16,
+    },
+    Image {
+        src: String,
+        width: u16,
+        height: u16,
+        radius: u16,
+    },
+}
+
+impl PageBlock {
+    fn contains_button(&self, control_id: &str) -> bool {
+        match self {
+            Self::Button { id, .. } => id == control_id,
+            Self::Div(frame) => frame
+                .children
+                .iter()
+                .any(|child| child.contains_button(control_id)),
+            _ => false,
+        }
+    }
+
+    fn flip_toggle(&mut self, control_id: &str) -> Option<bool> {
+        match self {
+            Self::Toggle { id, on, .. } if id == control_id => {
+                *on = !*on;
+                Some(*on)
+            }
+            Self::Div(frame) => {
+                for child in &mut frame.children {
+                    if let Some(on) = child.flip_toggle(control_id) {
+                        return Some(on);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageEvent {
+    pub plugin_id: String,
+    pub page_id: String,
+    pub control_id: String,
+    pub kind: PageEventKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageEventKind {
+    Click,
+    Toggle(bool),
+}
+
+#[derive(Debug)]
+pub(crate) struct PageRegistration {
+    pub id: String,
+    pub name: String,
+    pub icon_svg: Vec<u8>,
+    pub blocks: Vec<PageBlock>,
+    pub open: bool,
+}
+
+pub(crate) struct PageUpdate {
+    pub id: String,
+    pub name: Option<String>,
+    pub icon_svg: Option<Vec<u8>>,
+    pub blocks: Option<Vec<PageBlock>>,
+}
+
 pub(crate) struct TrackSpot {
     pub track_id: TrackId,
     pub view: LibraryView,
@@ -51,6 +211,7 @@ pub enum LibraryView {
     All,
     Liked,
     Playlist(String),
+    PluginPage(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +371,8 @@ pub struct Session {
     tracks: Vec<Track>,
     liked_order: Vec<TrackId>,
     pub playlists: Vec<Playlist>,
+    pub plugin_pages: Vec<PluginPage>,
+    page_events: Vec<PageEvent>,
     pub view: LibraryView,
     pub current: Option<TrackId>,
     pub playing: bool,
@@ -334,6 +497,8 @@ impl Session {
             tracks: library.tracks,
             liked_order,
             playlists: library.playlists,
+            plugin_pages: Vec::new(),
+            page_events: Vec::new(),
             view: library.view,
             current: library.current,
             playing: library.was_playing,
@@ -381,6 +546,8 @@ impl Session {
             tracks: Vec::new(),
             liked_order: Vec::new(),
             playlists: Vec::new(),
+            plugin_pages: Vec::new(),
+            page_events: Vec::new(),
             view: LibraryView::All,
             current: None,
             playing: false,
@@ -443,6 +610,8 @@ impl Session {
             tracks,
             liked_order: Vec::new(),
             playlists,
+            plugin_pages: Vec::new(),
+            page_events: Vec::new(),
             view: LibraryView::All,
             current: None,
             playing: false,
@@ -773,7 +942,13 @@ impl Session {
                 .iter()
                 .find(|playlist| &playlist.id == id)
                 .map(|playlist| playlist.name.clone())
-                .unwrap_or_else(|| "Playlist".into()),
+                .unwrap_or_else(|| "(unknown playlist)".into()),
+            LibraryView::PluginPage(id) => self
+                .plugin_pages
+                .iter()
+                .find(|page| &page.id == id)
+                .map(|page| page.name.clone())
+                .unwrap_or_else(|| "(unknown page)".into()),
         }
     }
 
@@ -788,6 +963,7 @@ impl Session {
         let parsed = parse_query(query);
         let mut indexes: Vec<usize> = match &self.view {
             LibraryView::Liked => self.liked_indexes(&parsed),
+            LibraryView::PluginPage(_) => Vec::new(),
             LibraryView::Playlist(id) => self
                 .playlists
                 .iter()
@@ -970,6 +1146,12 @@ impl Session {
                 .find(|playlist| &playlist.id == id)
                 .map(|playlist| playlist.name.clone())
                 .unwrap_or_else(|| "Playlist".into()),
+            LibraryView::PluginPage(id) => self
+                .plugin_pages
+                .iter()
+                .find(|page| &page.id == id)
+                .map(|page| page.name.clone())
+                .unwrap_or_else(|| "Plugin Page".into()),
         }
     }
 
@@ -977,6 +1159,7 @@ impl Session {
         match &self.view {
             LibraryView::All => !self.cue_containers.contains(&id),
             LibraryView::Liked => self.track(id).is_some_and(|track| track.liked),
+            LibraryView::PluginPage(_) => false,
             LibraryView::Playlist(playlist_id) => self
                 .playlists
                 .iter()
@@ -1023,6 +1206,7 @@ impl Session {
         match &self.view {
             LibraryView::All => !self.cue_containers.contains(&track.id),
             LibraryView::Liked => track.liked,
+            LibraryView::PluginPage(_) => false,
             LibraryView::Playlist(id) => self
                 .playlists
                 .iter()
@@ -1200,6 +1384,209 @@ impl Session {
         self.rebuild_indexes();
     }
 
+    pub(crate) fn plugin_register_page(
+        &mut self,
+        plugin_id: &str,
+        page: PageRegistration,
+    ) -> Result<(), String> {
+        let id = page.id.trim().to_string();
+        let name = page.name.trim().to_string();
+        if id.is_empty() {
+            return Err("Page id is empty".into());
+        }
+        if name.is_empty() {
+            return Err("Page name is empty".into());
+        }
+        if let Some(existing) = self
+            .plugin_pages
+            .iter_mut()
+            .find(|existing| existing.id == id)
+        {
+            if existing.plugin_id != plugin_id {
+                return Err("Page id is already registered".into());
+            }
+            existing.name = name;
+            existing.icon_svg = page.icon_svg;
+            existing.blocks = page.blocks;
+        } else {
+            self.plugin_pages.push(PluginPage {
+                id: id.clone(),
+                name,
+                icon_svg: page.icon_svg,
+                plugin_id: plugin_id.to_string(),
+                blocks: page.blocks,
+            });
+        }
+        if page.open {
+            self.set_view(LibraryView::PluginPage(id));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plugin_update_page(
+        &mut self,
+        plugin_id: &str,
+        page: PageUpdate,
+    ) -> Result<(), String> {
+        let Some(existing) = self
+            .plugin_pages
+            .iter_mut()
+            .find(|existing| existing.id == page.id)
+        else {
+            return Err("Page not found".into());
+        };
+        if existing.plugin_id != plugin_id {
+            return Err("Page not found".into());
+        }
+        if let Some(name) = page.name {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err("Page name is empty".into());
+            }
+            existing.name = name.to_string();
+        }
+        if let Some(icon) = page.icon_svg {
+            existing.icon_svg = icon;
+        }
+        if let Some(blocks) = page.blocks {
+            existing.blocks = blocks;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plugin_unregister_page(
+        &mut self,
+        plugin_id: &str,
+        id: &str,
+    ) -> Result<(), String> {
+        let Some(index) = self.plugin_pages.iter().position(|page| page.id == id) else {
+            return Ok(());
+        };
+        if self.plugin_pages[index].plugin_id != plugin_id {
+            return Err("Page not found".into());
+        }
+        self.plugin_pages.remove(index);
+        self.page_events.retain(|event| event.page_id != id);
+        self.leave_plugin_page(id);
+        Ok(())
+    }
+
+    pub(crate) fn plugin_open_page(&mut self, plugin_id: &str, id: &str) -> Result<(), String> {
+        let owned = self
+            .plugin_pages
+            .iter()
+            .any(|page| page.id == id && page.plugin_id == plugin_id);
+        if !owned {
+            return Err("Page not found".into());
+        }
+        self.set_view(LibraryView::PluginPage(id.to_string()));
+        Ok(())
+    }
+
+    pub(crate) fn plugin_page_activate(&mut self, page_id: &str, control_id: &str) {
+        let Some(plugin_id) = self.plugin_pages.iter().find_map(|page| {
+            let hit = page.id == page_id
+                && page
+                    .blocks
+                    .iter()
+                    .any(|block| block.contains_button(control_id));
+            hit.then(|| page.plugin_id.clone())
+        }) else {
+            return;
+        };
+        self.push_page_event(PageEvent {
+            plugin_id,
+            page_id: page_id.to_string(),
+            control_id: control_id.to_string(),
+            kind: PageEventKind::Click,
+        });
+    }
+
+    pub(crate) fn plugin_page_toggle(&mut self, page_id: &str, control_id: &str) {
+        let flipped = {
+            let Some(page) = self.plugin_pages.iter_mut().find(|page| page.id == page_id) else {
+                return;
+            };
+            let plugin_id = page.plugin_id.clone();
+            let mut on = None;
+            for block in &mut page.blocks {
+                if let Some(value) = block.flip_toggle(control_id) {
+                    on = Some(value);
+                    break;
+                }
+            }
+            on.map(|on| (plugin_id, on))
+        };
+        let Some((plugin_id, on)) = flipped else {
+            return;
+        };
+        self.push_page_event(PageEvent {
+            plugin_id,
+            page_id: page_id.to_string(),
+            control_id: control_id.to_string(),
+            kind: PageEventKind::Toggle(on),
+        });
+    }
+
+    pub(crate) fn plugin_take_page_events(&mut self, plugin_id: &str) -> Vec<PageEvent> {
+        let mut mine = Vec::new();
+        let mut kept = Vec::new();
+        for event in self.page_events.drain(..) {
+            if event.plugin_id == plugin_id {
+                mine.push(event);
+            } else {
+                kept.push(event);
+            }
+        }
+        self.page_events = kept;
+        mine
+    }
+
+    pub(crate) fn plugin_drop_pages(&mut self, plugin_id: &str) {
+        let open = matches!(&self.view, LibraryView::PluginPage(id) if self
+            .plugin_pages
+            .iter()
+            .any(|page| &page.id == id && page.plugin_id == plugin_id));
+        self.plugin_pages.retain(|page| page.plugin_id != plugin_id);
+        self.page_events
+            .retain(|event| event.plugin_id != plugin_id);
+        if open {
+            self.view = LibraryView::All;
+            self.remember_playback(true);
+        }
+    }
+
+    pub(crate) fn leave_unregistered_plugin_page(&mut self) {
+        let LibraryView::PluginPage(id) = &self.view else {
+            return;
+        };
+        let id = id.clone();
+        if self.plugin_page(&id).is_some() {
+            return;
+        }
+        self.view = LibraryView::All;
+        self.remember_playback(true);
+    }
+
+    fn leave_plugin_page(&mut self, id: &str) {
+        if matches!(&self.view, LibraryView::PluginPage(open) if open == id) {
+            self.view = LibraryView::All;
+            self.remember_playback(true);
+        }
+    }
+
+    fn push_page_event(&mut self, event: PageEvent) {
+        const MAX_EVENTS: usize = 64;
+        if self.page_events.len() >= MAX_EVENTS {
+            self.page_events.remove(0);
+        }
+        self.page_events.push(event);
+    }
+
+    pub fn plugin_page(&self, id: &str) -> Option<&PluginPage> {
+        self.plugin_pages.iter().find(|page| page.id == id)
+    }
+
     pub fn add_to_playlist(&mut self, playlist_id: &str, track: TrackId) -> bool {
         let Some(playlist) = self
             .playlists
@@ -1262,6 +1649,7 @@ impl Session {
         let saved = match &view {
             LibraryView::Playlist(id) => self.write_playlist_track_positions(id, &next),
             LibraryView::Liked => self.write_liked_positions(&next),
+            LibraryView::PluginPage(_) => Ok(()),
             LibraryView::All => {
                 let order = self.spliced_library_order(&next);
                 self.write_library_positions(&order)
@@ -1282,6 +1670,7 @@ impl Session {
                 }
             }
             LibraryView::Liked => self.liked_order = next.clone(),
+            LibraryView::PluginPage(_) => {}
             LibraryView::All => {
                 let order = self.spliced_library_order(&next);
                 self.apply_track_order(&order);
@@ -1349,7 +1738,7 @@ impl Session {
                     self.sync_playing_queue(&LibraryView::Liked);
                 }
             }
-            LibraryView::All => {
+            LibraryView::PluginPage(_) | LibraryView::All => {
                 let others: Vec<String> = self
                     .playlists
                     .iter()
@@ -1456,7 +1845,7 @@ impl Session {
     fn playing_source(&self, source: &LibraryView) -> bool {
         match source {
             LibraryView::Playlist(id) => self.playing_playlist.as_deref() == Some(id.as_str()),
-            LibraryView::All | LibraryView::Liked => {
+            LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => {
                 self.playing_playlist.is_none() && self.queue_matches(source)
             }
         }
@@ -1486,6 +1875,7 @@ impl Session {
                 .map(|playlist| playlist.track_ids.clone())
                 .unwrap_or_default(),
             LibraryView::Liked => self.liked_order.clone(),
+            LibraryView::PluginPage(_) => Vec::new(),
             LibraryView::All => self
                 .tracks
                 .iter()
@@ -1691,7 +2081,7 @@ impl Session {
     pub(crate) fn reload_lists(&mut self) -> Result<(), String> {
         let open = match &self.view {
             LibraryView::Playlist(id) => Some(id.clone()),
-            LibraryView::All | LibraryView::Liked => None,
+            LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => None,
         };
         let db = self
             .db
@@ -2007,7 +2397,7 @@ impl Session {
     fn active_playlist_id(&self) -> Option<String> {
         match &self.view {
             LibraryView::Playlist(id) => Some(id.clone()),
-            LibraryView::All | LibraryView::Liked => None,
+            LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => None,
         }
     }
 
@@ -2032,6 +2422,7 @@ impl Session {
                     .find(|playlist| &playlist.id == id)
                     .map(|playlist| playlist.track_ids.clone())
                     .unwrap_or_default(),
+                LibraryView::PluginPage(_) => Vec::new(),
                 LibraryView::All => self.tracks.iter().map(|track| track.id).collect(),
             }
         };
@@ -3104,6 +3495,7 @@ impl Session {
             match &self.view {
                 LibraryView::Liked => Some(LIKED_ID.to_string()),
                 LibraryView::Playlist(id) => Some(id.clone()),
+                LibraryView::PluginPage(_) => None,
                 LibraryView::All => Some(ALL_ID.to_string()),
             }
         });
@@ -3512,6 +3904,81 @@ impl Session {
             .ok_or_else(|| "Track is not in the library".to_string())?;
         self.set_liked(id, liked);
         Ok(())
+    }
+
+    pub(crate) fn plugin_add_remote_track(
+        &mut self,
+        track: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let url = track
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .ok_or_else(|| "Remote track requires an http(s) URL".to_string())?;
+        let title = track
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Untitled")
+            .trim()
+            .to_string();
+        let artist = track
+            .get("artist")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Unknown artist")
+            .trim()
+            .to_string();
+        let album = track
+            .get("album")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("SoundCloud")
+            .trim()
+            .to_string();
+        let duration = track
+            .get("durationSecs")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let liked = track
+            .get("liked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if let Some(existing) = self.track_by_path(url) {
+            self.set_liked(existing, liked);
+            return Ok(serde_json::json!({ "path": url, "id": existing.0 }));
+        }
+        let Some(db) = &self.db else {
+            return Err("Library database is not open".into());
+        };
+        let key = crate::ui::paths::path_key(url);
+        let id: i64 = db
+            .query_row(
+                "INSERT INTO tracks(root_id, rel_path, path_key, file_name, extension, size, title, artist, album, duration_secs, library_position)
+                 VALUES (NULL, ?1, ?2, ?3, 'url', 0, ?4, ?5, ?6, ?7,
+                         (SELECT COALESCE(MAX(library_position), -1) + 1 FROM tracks))
+                 RETURNING id",
+                rusqlite::params![url, key, title, title, artist, album, duration],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("Could not save remote track: {error}"))?;
+        let id = TrackId(u32::try_from(id).map_err(|_| "Remote track id is too large")?);
+        self.tracks.push(Track {
+            id,
+            title,
+            artist,
+            album,
+            duration,
+            liked: false,
+            path: url.to_string(),
+            cover: None,
+            lyrics: None,
+        });
+        self.rebuild_indexes();
+        if liked {
+            self.set_liked(id, true);
+        }
+        self.list_epoch = self.list_epoch.wrapping_add(1);
+        Ok(serde_json::json!({ "path": url, "id": id.0 }))
     }
 
     pub(crate) fn plugin_import(
@@ -4835,5 +5302,120 @@ mod tests {
         session.plugin_delete_playlist(&created.id).unwrap();
         assert!(session.plugin_playlist(&created.id).is_err());
         assert!(session.plugin_clear_playlist("__all__").is_err());
+    }
+
+    #[test]
+    fn a_plugin_page_keeps_its_blocks_and_events() {
+        let mut session = Session::preview();
+        session
+            .plugin_register_page("user.panel", sample_page(false))
+            .unwrap();
+        assert!(session
+            .plugin_register_page("user.other", sample_page(false))
+            .is_err());
+
+        session
+            .plugin_update_page(
+                "user.panel",
+                PageUpdate {
+                    id: "panel".into(),
+                    name: None,
+                    icon_svg: None,
+                    blocks: Some(vec![
+                        PageBlock::Button {
+                            id: "scan".into(),
+                            label: "Scan".into(),
+                        },
+                        PageBlock::Toggle {
+                            id: "invert".into(),
+                            label: "Invert".into(),
+                            on: false,
+                        },
+                    ]),
+                },
+            )
+            .unwrap();
+
+        assert!(session.plugin_open_page("user.other", "panel").is_err());
+        session.plugin_open_page("user.panel", "panel").unwrap();
+        assert!(matches!(session.view, LibraryView::PluginPage(id) if id == "panel"));
+
+        session.plugin_page_activate("panel", "scan");
+        session.plugin_page_toggle("panel", "invert");
+        let toggle = session
+            .plugin_page("panel")
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                PageBlock::Toggle { on, .. } => Some(*on),
+                _ => None,
+            });
+        assert_eq!(toggle, Some(true));
+        assert!(session.plugin_take_page_events("user.other").is_empty());
+        let events = session.plugin_take_page_events("user.panel");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, PageEventKind::Click);
+        assert_eq!(events[1].kind, PageEventKind::Toggle(true));
+
+        session.plugin_drop_pages("user.panel");
+        assert!(session.plugin_pages.is_empty());
+        assert!(matches!(session.view, LibraryView::All));
+    }
+
+    #[test]
+    fn a_button_inside_a_div_still_sends_a_click() {
+        let mut session = Session::preview();
+        session
+            .plugin_register_page(
+                "user.panel",
+                PageRegistration {
+                    id: "panel".into(),
+                    name: "Panel".into(),
+                    icon_svg: Vec::new(),
+                    open: false,
+                    blocks: vec![PageBlock::Div(PageFrame {
+                        axis: PageAxis::Row,
+                        align: PageAlign::Center,
+                        justify: PageJustify::Start,
+                        fill: PageFill::None,
+                        gap: 8,
+                        pad: 0,
+                        radius: 0,
+                        grow: false,
+                        wrap: false,
+                        scroll: PageScroll::None,
+                        width: None,
+                        height: None,
+                        children: vec![PageBlock::Button {
+                            id: "play".into(),
+                            label: "Play".into(),
+                        }],
+                    })],
+                },
+            )
+            .unwrap();
+        session.plugin_page_activate("panel", "play");
+        let events = session.plugin_take_page_events("user.panel");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].control_id, "play");
+    }
+
+    #[test]
+    fn a_restored_page_closes_when_nobody_registered_it() {
+        let mut session = Session::preview();
+        session.view = LibraryView::PluginPage("missing".into());
+        session.leave_unregistered_plugin_page();
+        assert!(matches!(session.view, LibraryView::All));
+    }
+
+    fn sample_page(open: bool) -> PageRegistration {
+        PageRegistration {
+            id: "panel".into(),
+            name: "Panel".into(),
+            icon_svg: b"<svg/>".to_vec(),
+            blocks: vec![PageBlock::Heading("Hello".into())],
+            open,
+        }
     }
 }

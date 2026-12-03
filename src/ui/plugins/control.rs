@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use super::bridge;
 use super::model::{ImportRequest, PlayerView, PlaylistDetail, PlaylistSummary};
+use crate::ui::session::{PageEvent, PageRegistration, PageUpdate};
 use muzeeka::audio::player::{ExtraOutputInfo, OutputDevice};
 
 pub trait PlayerControl: Send + Sync {
@@ -37,6 +38,12 @@ pub trait PlayerControl: Send + Sync {
     fn set_liked(&self, path: &str, liked: bool) -> Result<(), String>;
     fn tracks(&self, query: &str) -> Result<Value, String>;
     fn import(&self, request: ImportRequest) -> Result<Value, String>;
+    fn add_remote_track(&self, track: Value) -> Result<Value, String>;
+    fn register_page(&self, plugin_id: String, page: PageRegistration) -> Result<(), String>;
+    fn update_page(&self, plugin_id: String, page: PageUpdate) -> Result<(), String>;
+    fn unregister_page(&self, plugin_id: String, page_id: String) -> Result<(), String>;
+    fn open_page(&self, plugin_id: String, page_id: String) -> Result<(), String>;
+    fn take_page_events(&self, plugin_id: String) -> Result<Vec<PageEvent>, String>;
 }
 
 #[derive(Clone, Default)]
@@ -256,6 +263,30 @@ impl PlayerControl for SessionControl {
             .collect();
         crate::ui::import::fill_blank_names(&mut files, &labels);
         bridge::with_session(move |session| session.plugin_import(&files, &request))
+    }
+
+    fn add_remote_track(&self, track: Value) -> Result<Value, String> {
+        bridge::with_session(move |session| session.plugin_add_remote_track(track))
+    }
+
+    fn register_page(&self, plugin_id: String, page: PageRegistration) -> Result<(), String> {
+        bridge::with_session(move |session| session.plugin_register_page(&plugin_id, page))
+    }
+
+    fn update_page(&self, plugin_id: String, page: PageUpdate) -> Result<(), String> {
+        bridge::with_session(move |session| session.plugin_update_page(&plugin_id, page))
+    }
+
+    fn unregister_page(&self, plugin_id: String, page_id: String) -> Result<(), String> {
+        bridge::with_session(move |session| session.plugin_unregister_page(&plugin_id, &page_id))
+    }
+
+    fn open_page(&self, plugin_id: String, page_id: String) -> Result<(), String> {
+        bridge::with_session(move |session| session.plugin_open_page(&plugin_id, &page_id))
+    }
+
+    fn take_page_events(&self, plugin_id: String) -> Result<Vec<PageEvent>, String> {
+        bridge::with_session(move |session| Ok(session.plugin_take_page_events(&plugin_id)))
     }
 }
 

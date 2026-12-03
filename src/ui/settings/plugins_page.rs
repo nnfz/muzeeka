@@ -18,6 +18,7 @@ pub(super) struct PluginUi {
     error: Option<String>,
     fields: HashMap<String, gpui::Entity<TextField>>,
     synced: HashMap<String, String>,
+    blurs: HashMap<String, gpui::Subscription>,
     bounds: HashMap<String, Bounds<Pixels>>,
     pub(super) due: bool,
     refreshed: Instant,
@@ -39,6 +40,7 @@ impl PluginUi {
             error: None,
             fields: HashMap::new(),
             synced: HashMap::new(),
+            blurs: HashMap::new(),
             bounds: HashMap::new(),
             due: false,
             refreshed: Instant::now(),
@@ -115,6 +117,37 @@ impl SettingsWindow {
         self.plugins
             .synced
             .retain(|key, _| live.iter().any(|live| live == key));
+        self.plugins
+            .blurs
+            .retain(|key, _| live.iter().any(|live| live == key));
+    }
+
+    pub(super) fn wire_plugin_blur(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let pending: Vec<(String, gpui::Entity<TextField>)> = self
+            .plugins
+            .fields
+            .iter()
+            .filter(|(key, _)| !self.plugins.blurs.contains_key(*key))
+            .map(|(key, field)| (key.clone(), field.clone()))
+            .collect();
+        for (key, field) in pending {
+            let handle = field.read(cx).focus.clone();
+            let blur_key = key.clone();
+            let subscription = cx.on_blur(&handle, window, move |this, _window, cx| {
+                let Some(field) = this.plugins.fields.get(&blur_key).cloned() else {
+                    return;
+                };
+                let text = field.read(cx).content.to_string();
+                let blur_key = blur_key.clone();
+                let settings = cx.entity();
+                cx.defer(move |app| {
+                    settings.update(app, |this, cx| {
+                        this.commit_plugin_text(&blur_key, &text, true, cx);
+                    });
+                });
+            });
+            self.plugins.blurs.insert(key, subscription);
+        }
     }
 
     pub(super) fn plugins_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -321,16 +354,14 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(
-                div().flex().justify_end().child(self.settings_button(
-                    "store-refresh",
-                    refresh_label,
-                    cx,
-                    |this, cx| {
-                        this.fetch_store(cx);
-                    },
-                )),
-            )
+            .child(div().flex().justify_end().child(self.settings_button(
+                "store-refresh",
+                refresh_label,
+                cx,
+                |this, cx| {
+                    this.fetch_store(cx);
+                },
+            )))
             .when_some(self.plugins.store_error.clone(), |block, error| {
                 block.child(
                     div()
@@ -748,19 +779,30 @@ impl SettingsWindow {
         &self,
         plugin: &PluginInfo,
         spec: &PluginSettingSpec,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = draft_key(&plugin.id, &spec.key);
         let Some(field) = self.plugins.fields.get(&key).cloned() else {
             return div().into_any_element();
         };
+        let focus = field.read(cx).focus.clone();
         div()
+            .id(SharedString::from(format!("plugin-input-{key}")))
             .w(px(160.))
             .h(px(28.))
             .px(px(8.))
             .flex_shrink_0()
             .rounded_md()
             .bg(theme::bg_elevated())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left {
+                        cx.stop_propagation();
+                        focus.focus(window, cx);
+                    }
+                }),
+            )
             .child(field)
             .into_any_element()
     }
@@ -775,11 +817,21 @@ impl SettingsWindow {
         let Some(field) = self.plugins.fields.get(&key).cloned() else {
             return div().into_any_element();
         };
+        let focus = field.read(cx).focus.clone();
         div()
             .flex()
             .items_center()
             .gap(px(6.))
             .flex_shrink_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |_, event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button == MouseButton::Left {
+                        cx.stop_propagation();
+                        focus.focus(window, cx);
+                    }
+                }),
+            )
             .child(self.step_button(&plugin.id, spec, -1.0, "−", cx))
             .child(
                 div()
@@ -1253,12 +1305,32 @@ fn make_plugin_field(
     cx.new(move |cx| {
         let element_id = SharedString::from(format!("plugin-field:{draft_key}"));
         let submit_key = draft_key.clone();
-        let mut field = TextField::new(cx, "", |_, _, _| {}, |_, _| {}).element_id(element_id);
-        field.set_on_submit(move |text, _window, app| {
+        let change_key = draft_key.clone();
+        let change_settings = settings.clone();
+        let mut field = TextField::new(
+            cx,
+            "",
+            move |text, window, app| {
+                let text = text.to_string();
+                let key = change_key.clone();
+                let settings = change_settings.clone();
+                window.defer(app, move |_, app| {
+                    settings.update(app, |this, cx| {
+                        this.commit_plugin_text(&key, &text, false, cx);
+                    });
+                });
+            },
+            |_, _| {},
+        )
+        .element_id(element_id);
+        field.set_on_submit(move |text, window, app| {
             let text = text.to_string();
             let submit_key = submit_key.clone();
-            settings.update(app, |this, cx| {
-                this.commit_plugin_text(&submit_key, &text, cx);
+            let settings = settings.clone();
+            window.defer(app, move |_, app| {
+                settings.update(app, |this, cx| {
+                    this.commit_plugin_text(&submit_key, &text, true, cx);
+                });
             });
         });
         field.replace_text(initial, cx);
@@ -1267,7 +1339,14 @@ fn make_plugin_field(
 }
 
 impl SettingsWindow {
-    fn commit_plugin_text(&mut self, draft_key: &str, text: &str, cx: &mut Context<Self>) {
+    /// `finalize` is false while typing: invalid input is ignored and the field text is left alone.
+    fn commit_plugin_text(
+        &mut self,
+        draft_key: &str,
+        text: &str,
+        finalize: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((plugin_id, key)) = draft_key.split_once(':') else {
             return;
         };
@@ -1284,8 +1363,10 @@ impl SettingsWindow {
         let value = match spec.kind {
             SettingKind::Number | SettingKind::Slider => {
                 let Ok(parsed) = text.trim().parse::<f64>() else {
-                    self.plugins.error = Some("Enter a number".into());
-                    cx.notify();
+                    if finalize {
+                        self.plugins.error = Some("Enter a number".into());
+                        cx.notify();
+                    }
                     return;
                 };
                 spec.sanitize(Some(&json!(parsed)))
@@ -1293,7 +1374,43 @@ impl SettingsWindow {
             SettingKind::String => json!(text),
             _ => return,
         };
-        self.write_plugin_setting(plugin_id, key, value, cx);
+        let unchanged = self
+            .plugins
+            .list
+            .iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .and_then(|plugin| plugin.config.get(key))
+            == Some(&value);
+        if unchanged {
+            if finalize {
+                let display = json_display(&value);
+                self.plugins
+                    .synced
+                    .insert(draft_key.to_string(), display.clone());
+                if let Some(field) = self.plugins.fields.get(draft_key).cloned() {
+                    field.update(cx, |field, cx| {
+                        if field.content.to_string() != display {
+                            field.replace_text(display, cx);
+                        }
+                    });
+                }
+            }
+            return;
+        }
+        if finalize {
+            self.write_plugin_setting(plugin_id, key, value, cx);
+        } else {
+            match crate::ui::plugins::set_config(cx, plugin_id, json!({ key: value })) {
+                Ok(_) => {
+                    self.plugins.error = None;
+                    self.reload_plugins(cx);
+                }
+                Err(error) => {
+                    self.plugins.error = Some(error);
+                    cx.notify();
+                }
+            }
+        }
     }
 }
 

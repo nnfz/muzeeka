@@ -25,17 +25,22 @@ pub fn attach(
     session: Entity<Session>,
     cx: &mut gpui::Context<crate::ui::main_window::MainWindow>,
 ) {
-    bridge::set_session(session);
+    bridge::set_session(session.clone());
     bridge::enter(cx, registry::boot);
+    session.update(cx, |session, cx| {
+        session.leave_unregistered_plugin_page();
+        cx.notify();
+    });
     cx.spawn(async move |view, async_cx| loop {
         async_cx
             .background_executor()
             .timer(std::time::Duration::from_millis(40))
             .await;
-        let drained = view.update(async_cx, |_view, cx| {
+        let drained = view.update(async_cx, |window, cx| {
             if let Some(session) = bridge::session() {
                 bridge::drain(cx, &session);
             }
+            window.follow_plugin_view(cx);
         });
         if drained.is_err() {
             break;

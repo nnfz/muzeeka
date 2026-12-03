@@ -38,6 +38,7 @@ pub enum SliderDrag {
 
 pub struct MainWindow {
     pub(crate) session: gpui::Entity<Session>,
+    pub(crate) open_view: crate::ui::session::LibraryView,
     pub(crate) search: gpui::Entity<TextField>,
     pub(crate) focus: FocusHandle,
     pub(crate) use_ui_font: bool,
@@ -366,6 +367,7 @@ impl MainWindow {
     pub fn new(use_ui_font: bool, cx: &mut Context<Self>) -> Self {
         let session = cx.new(|_| Session::open());
         crate::ui::plugins::attach(session.clone(), cx);
+        let open_view = session.read(cx).view.clone();
         let initial_scroll = {
             let session = session.read(cx);
             session.saved_scroll(&session.view)
@@ -472,6 +474,7 @@ impl MainWindow {
 
         Self {
             session,
+            open_view,
             search,
             focus,
             use_ui_font,
@@ -1025,7 +1028,9 @@ impl MainWindow {
     ) {
         let id = match &self.session.read(cx).view {
             session::LibraryView::Playlist(id) => id.clone(),
-            session::LibraryView::All | session::LibraryView::Liked => return,
+            session::LibraryView::All
+            | session::LibraryView::Liked
+            | session::LibraryView::PluginPage(_) => return,
         };
         if matches!(&self.menu, PopMenu::Rename { id: editing } if editing == &id) {
             return;
@@ -1134,6 +1139,10 @@ impl Render for MainWindow {
         let main_ui: Vec<AnyElement> = if self.fullscreen_covered() {
             Vec::new()
         } else {
+            let session = self.session.read(cx);
+            let is_plugin_page = matches!(session.view, session::LibraryView::PluginPage(_));
+            drop(session);
+
             vec![
                 self.header(window, cx).into_any_element(),
                 div()
@@ -1143,7 +1152,11 @@ impl Render for MainWindow {
                     .px(px(8.))
                     .pb(px(102.))
                     .child(self.sidebar(cx))
-                    .child(self.track_list(cx))
+                    .child(if is_plugin_page {
+                        self.plugin_page_content(cx).into_any_element()
+                    } else {
+                        self.track_list(cx).into_any_element()
+                    })
                     .into_any_element(),
                 self.transport(cx).into_any_element(),
                 self.search_suggestions(window, cx).into_any_element(),
@@ -1418,6 +1431,18 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// A plugin can change the open view without going through the sidebar.
+    /// Keep the track-list scroll in step once that happens.
+    pub(crate) fn follow_plugin_view(&mut self, cx: &mut Context<Self>) {
+        let view = self.session.read(cx).view.clone();
+        if view == self.open_view {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.open_view, view.clone());
+        self.swap_view_scroll(&previous, &view, cx);
+        self.clear_selection();
+    }
+
     /// Stores the track list scroll of the view being left and restores the one
     /// remembered for the view being opened (the top for a view not seen yet).
     pub(crate) fn swap_view_scroll(
@@ -1479,9 +1504,10 @@ impl MainWindow {
         self.swap_view_scroll(&previous, &view, cx);
         self.clear_selection();
         self.session.update(cx, |session, cx| {
-            session.set_view(view);
+            session.set_view(view.clone());
             cx.notify();
         });
+        self.open_view = view;
         let y = self.track_scroll.0.borrow().base_handle.offset().y.as_f32();
         self.track_ease.snap(y);
         self.pending_reveal = Some((id, 3));

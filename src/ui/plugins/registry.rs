@@ -165,6 +165,7 @@ impl PluginRegistry {
         let native = Arc::clone(&self.native);
         let host = self.host.clone();
         let id = id.to_string();
+        let page_owner = id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name(format!("plugin-start-{id}"))
@@ -173,7 +174,22 @@ impl PluginRegistry {
                 let _ = tx.send(result);
             })
             .map_err(|error| format!("Failed to start plugin thread: {error}"))?;
-        bridge::wait_on_ui(&rx, Duration::from_secs(30))?
+        let started = bridge::wait_on_ui(&rx, Duration::from_secs(30));
+        let failed = !matches!(&started, Ok(Ok(())));
+        if failed {
+            self.drop_plugin_pages(&page_owner);
+        }
+        started?
+    }
+
+    fn drop_plugin_pages(&self, id: &str) {
+        let id = id.to_string();
+        if let Err(err) = bridge::with_session(move |session| {
+            session.plugin_drop_pages(&id);
+            Ok(())
+        }) {
+            eprintln!("[plugins] drop pages: {err}");
+        }
     }
 
     fn stop_plugin(&self, id: &str) {
@@ -191,12 +207,11 @@ impl PluginRegistry {
             if let Err(err) = self.native.stop(id) {
                 eprintln!("[plugins] stop native {id}: {err}");
             }
-            return;
-        }
-        if let Err(err) = bridge::wait_on_ui(&rx, Duration::from_secs(8)) {
+        } else if let Err(err) = bridge::wait_on_ui(&rx, Duration::from_secs(8)) {
             eprintln!("[plugins] stop native {id}: {err}");
         }
         self.host.http.stop(id);
+        self.drop_plugin_pages(id);
     }
 
     pub fn list(&self) -> Vec<PluginInfo> {

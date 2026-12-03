@@ -5,7 +5,9 @@ use gpui::App;
 mod ui;
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    gpui_platform::application()
+        .with_http_client(std::sync::Arc::new(ui::http_client::UreqHttpClient))
+        .run(|cx: &mut App| {
         let use_ui_font = load_ui_font(cx);
         ui::bind_keys(cx);
         ui::MainWindow::open(use_ui_font, cx);

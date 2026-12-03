@@ -37,6 +37,7 @@ discord-rich-presence = "1.1"
 
 # Network
 ureq = { version = "3", features = ["json"] }
+http = "1"
 urlencoding = "2"
 base64 = "0.22"
 

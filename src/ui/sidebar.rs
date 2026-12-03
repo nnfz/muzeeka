@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, size, uniform_list, AnimationExt, AnyElement, ColorExt, Context,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
+    div, prelude::*, px, rgb_to_hsla, size, svg, uniform_list, AnimationExt, AnyElement, ColorExt,
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString, Styled,
 };
 
 use crate::ui::cover::cover_art;
@@ -19,10 +19,11 @@ impl MainWindow {
         let all_count = session.track_count();
         let liked_count = session.liked_count();
         let playlists = session.playlists.clone();
+        let plugin_pages = session.plugin_pages.clone();
         let density = session.playlist_density;
         let bars_id = session.bars_playlist().map(str::to_owned);
 
-        div()
+        let mut sidebar = div()
             .relative()
             .flex()
             .flex_col()
@@ -57,7 +58,14 @@ impl MainWindow {
                 false,
                 cx,
                 |this, window, cx| this.select_view(LibraryView::Liked, window, cx),
-            ))
+            ));
+
+        for page in plugin_pages {
+            let active = matches!(&view, LibraryView::PluginPage(id) if id == &page.id);
+            sidebar = sidebar.child(self.plugin_page_row(&page, active, cx));
+        }
+
+        sidebar
             .child(div().mt(px(6.)).mx(px(8.)).h(px(1.)).bg(theme::border()))
             .child(self.playlist_list(playlists, view, density, bars_id, cx))
     }
@@ -185,6 +193,95 @@ impl MainWindow {
             )
             .with_animation(
                 SharedString::from(format!("{id}-hover")),
+                MainWindow::sidebar_fade(),
+                move |row, phase| {
+                    if active {
+                        row
+                    } else {
+                        row.bg(theme::hover().opacity(if hovered { phase } else { 1.0 - phase }))
+                    }
+                },
+            )
+            .into_any_element()
+    }
+
+    fn plugin_page_row(
+        &self,
+        page: &crate::ui::session::PluginPage,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let page_id = page.id.clone();
+        let hover_id = SharedString::from(format!("plugin-page-{}", page.id));
+        let press_id = hover_id.clone();
+        let release_id = hover_id.clone();
+        let hovered = self.hovered_ui.as_ref() == Some(&hover_id);
+        let icon_data = page.icon_svg.clone();
+
+        div()
+            .id(hover_id.clone())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .mx(px(6.))
+            .mt(px(4.))
+            .px(px(6.))
+            .h(px(40.))
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::accent_soft()))
+            .on_hover(Self::hover_listener(hover_id.clone(), cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _cx| {
+                    this.arm(&press_id, false);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, window, cx| {
+                    if this.armed(&release_id) {
+                        this.select_view(
+                            crate::ui::session::LibraryView::PluginPage(page_id.clone()),
+                            window,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded_md()
+                    .bg(theme::bg_elevated())
+                    .child(page_icon(&icon_data)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(14.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(page.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .text_color(theme::text_muted())
+                            .child("Plugin"),
+                    ),
+            )
+            .with_animation(
+                SharedString::from(format!("{}-hover", hover_id)),
                 MainWindow::sidebar_fade(),
                 move |row, phase| {
                     if active {
@@ -1026,9 +1123,10 @@ impl MainWindow {
         self.swap_view_scroll(&previous, &view, cx);
         self.clear_selection();
         self.session.update(cx, |session, cx| {
-            session.set_view(view);
+            session.set_view(view.clone());
             cx.notify();
         });
+        self.open_view = view;
         self.focus.focus(window, cx);
     }
 
@@ -1118,4 +1216,17 @@ fn count_label(count: usize) -> String {
     } else {
         format!("{count} tracks")
     }
+}
+
+fn page_icon(data: &[u8]) -> AnyElement {
+    if data.is_empty() {
+        return div().size(px(16.)).into_any_element();
+    }
+    svg()
+        .data(data)
+        .text_color(rgb_to_hsla(theme::text()))
+        .w(px(16.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .into_any_element()
 }

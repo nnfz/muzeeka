@@ -322,7 +322,8 @@ async fn run_server(
             .route("/api/playlist/clear", post(api_playlist_clear))
             .route("/api/playlist/tracks", post(api_playlist_tracks))
             .route("/api/tracks/delete", post(api_tracks_delete))
-            .route("/api/library/import", post(api_library_import));
+            .route("/api/library/import", post(api_library_import))
+            .route("/api/library/remote", post(api_library_remote));
     }
 
     let app = if let Some(dir) = static_dir {
@@ -600,6 +601,11 @@ async fn api_info(State(state): State<AppState>) -> Json<InfoResponse> {
                 path: "/api/library/import",
                 description: "Import files { paths, playlist? | playlistId?, clear?, open? }",
             },
+            EndpointDoc {
+                method: "POST",
+                path: "/api/library/remote",
+                description: "Add browser-provided remote tracks { tracks: [{ url, title, artist, album?, durationSecs?, liked? }] }",
+            },
         ],
     })
 }
@@ -728,6 +734,23 @@ fn ndjson_stream_response(controller: Arc<dyn PlayerControl>, interval_ms: u64) 
         .header(header::CONNECTION, "keep-alive")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteTracksBody {
+    #[serde(default)]
+    tracks: Vec<serde_json::Value>,
+}
+
+async fn api_library_remote(
+    State(state): State<AppState>,
+    Json(body): Json<RemoteTracksBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let mut added = Vec::with_capacity(body.tracks.len());
+    for track in body.tracks {
+        added.push(state.controller.add_remote_track(track)?);
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "tracks": added })))
 }
 
 async fn api_state(State(state): State<AppState>) -> Result<Json<serde_json::Value>, AppError> {

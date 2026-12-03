@@ -418,7 +418,7 @@ impl MainWindow {
                     .iter()
                     .find(|playlist| &playlist.id == id)
                     .map(|playlist| (playlist.id.clone(), playlist.name.clone())),
-                LibraryView::All | LibraryView::Liked => None,
+                LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => None,
             }
         };
         let place_at =
@@ -819,7 +819,7 @@ impl MainWindow {
                 .iter()
                 .find(|playlist| &playlist.id == id)
                 .map(|playlist| playlist.name.clone()),
-            LibraryView::All | LibraryView::Liked => None,
+            LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => None,
         }
     }
 }

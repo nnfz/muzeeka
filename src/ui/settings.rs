@@ -122,6 +122,7 @@ impl SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.wire_imgbb_blur(window, cx);
+        self.wire_plugin_blur(window, cx);
         let section = self.section;
         let session = self.session.clone();
         div()

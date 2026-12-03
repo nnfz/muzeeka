@@ -8,10 +8,14 @@ use super::control::{ok_value, PlayerControl, SessionControl};
 use super::http::HttpHub;
 use super::http_server::{sanitize_port, ServeOpts, DEFAULT_HTTP_PORT};
 use super::manifest::{
-    AUDIO_DEVICES, AUDIO_OUTPUT, HTTP_LISTEN, LIBRARY_READ, LIBRARY_WRITE, PLAYER_CONTROL,
-    PLAYER_READ,
+    AUDIO_DEVICES, AUDIO_OUTPUT, HTTP_LISTEN, LIBRARY_READ, LIBRARY_REMOTE, LIBRARY_WRITE,
+    PLAYER_CONTROL, PLAYER_READ, UI_PAGE,
 };
 use super::model::ImportRequest;
+use crate::ui::session::{
+    PageAlign, PageAxis, PageBlock, PageEvent, PageEventKind, PageFill, PageFrame, PageJustify,
+    PageRegistration, PageScroll, PageUpdate,
+};
 
 #[derive(Clone)]
 pub struct PluginHost {
@@ -182,6 +186,10 @@ impl PluginHost {
                 control.set_liked(&path, liked)?;
                 Ok(ok_value())
             }
+            "library.addRemoteTrack" => {
+                require(perms, LIBRARY_REMOTE)?;
+                control.add_remote_track(args.clone())
+            }
             "audio.devices" => {
                 require(perms, AUDIO_DEVICES)?;
                 Ok(serde_json::to_value(control.devices()?).unwrap_or(Value::Null))
@@ -239,6 +247,17 @@ impl PluginHost {
                 Ok(serde_json::to_value(self.http.status(plugin_id)).unwrap_or(Value::Null))
             }
             "plugin.getConfig" | "settings.get" => Ok(load_settings(plugin_id)),
+            "plugin.openUrl" => {
+                let url = string_arg(args, "url")?;
+                if !(url.starts_with("https://")
+                    || url.starts_with("http://localhost")
+                    || url.starts_with("http://127.0.0.1"))
+                {
+                    return Err("plugin.openUrl only accepts https or local callback URLs".into());
+                }
+                crate::ui::plugins::open_url(&url)?;
+                Ok(ok_value())
+            }
             "plugin.setConfig" | "settings.set" => {
                 let values = if method == "settings.set" {
                     args.get("values").cloned().unwrap_or_else(|| args.clone())
@@ -249,6 +268,43 @@ impl PluginHost {
                     return Err("settings.set expects an object".into());
                 }
                 merge_settings(plugin_id, values)
+            }
+            // Custom pages. blocks: heading, text, row, button, toggle, div, svg, image.
+            // div is a flex box (dir, align, justify, gap, pad, radius, bg, scroll, children).
+            // image.src is an http(s) URL. The player downloads it.
+            // ui.registerPage { id, name, icon?, blocks?, open? }
+            // ui.updatePage { id, name?, icon?, blocks? }
+            // ui.unregisterPage { id }
+            // ui.openPage { id }
+            // ui.events {} -> { events: [{ pageId, id, kind, on? }] }
+            "ui.registerPage" => {
+                require(perms, UI_PAGE)?;
+                let page = parse_page_registration(args)?;
+                control.register_page(plugin_id.to_string(), page)?;
+                Ok(ok_value())
+            }
+            "ui.updatePage" => {
+                require(perms, UI_PAGE)?;
+                let page = parse_page_update(args)?;
+                control.update_page(plugin_id.to_string(), page)?;
+                Ok(ok_value())
+            }
+            "ui.unregisterPage" => {
+                require(perms, UI_PAGE)?;
+                let id = string_arg(args, "id")?;
+                control.unregister_page(plugin_id.to_string(), id)?;
+                Ok(ok_value())
+            }
+            "ui.openPage" => {
+                require(perms, UI_PAGE)?;
+                let id = string_arg(args, "id")?;
+                control.open_page(plugin_id.to_string(), id)?;
+                Ok(ok_value())
+            }
+            "ui.events" => {
+                require(perms, UI_PAGE)?;
+                let events = control.take_page_events(plugin_id.to_string())?;
+                Ok(json!({ "events": events.iter().map(page_event_json).collect::<Vec<_>>() }))
             }
             "log.info" => {
                 let message = args.get("message").and_then(Value::as_str).unwrap_or("");
@@ -262,6 +318,389 @@ impl PluginHost {
             }
             other => Err(format!("Unknown plugin API '{other}'")),
         }
+    }
+}
+
+const MAX_PAGE_NODES: usize = 240;
+const MAX_PAGE_DEPTH: usize = 6;
+const MAX_PAGE_TEXT: usize = 2_000;
+const MAX_PAGE_ICON: usize = 48 * 1024;
+
+fn parse_page_registration(args: &Value) -> Result<PageRegistration, String> {
+    let blocks = match args.get("blocks") {
+        Some(value) => parse_page_blocks(value)?,
+        None => Vec::new(),
+    };
+    Ok(PageRegistration {
+        id: page_id_arg(args)?,
+        name: page_name_arg(args, true)?.unwrap_or_default(),
+        icon_svg: parse_page_icon(args.get("icon"))?,
+        blocks,
+        open: args.get("open").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn parse_page_update(args: &Value) -> Result<PageUpdate, String> {
+    let blocks = match args.get("blocks") {
+        Some(value) => Some(parse_page_blocks(value)?),
+        None => None,
+    };
+    let name = page_name_arg(args, false)?;
+    let icon_svg = match args.get("icon") {
+        Some(value) => Some(parse_page_icon(Some(value))?),
+        None => None,
+    };
+    Ok(PageUpdate {
+        id: page_id_arg(args)?,
+        name,
+        icon_svg,
+        blocks,
+    })
+}
+
+fn page_name_arg(args: &Value, required: bool) -> Result<Option<String>, String> {
+    let Some(value) = args.get("name") else {
+        if required {
+            return Err("missing 'name'".into());
+        }
+        return Ok(None);
+    };
+    let name = value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("missing 'name'")?;
+    if name.chars().count() > 80 {
+        return Err("name is too long".into());
+    }
+    Ok(Some(name.to_string()))
+}
+
+fn page_id_arg(args: &Value) -> Result<String, String> {
+    let id = string_arg(args, "id")?;
+    if !is_page_token(&id) {
+        return Err("invalid page id".into());
+    }
+    Ok(id)
+}
+
+fn parse_page_icon(value: Option<&Value>) -> Result<Vec<u8>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let raw = value.as_str().ok_or("icon must be a string")?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = if raw.starts_with('<') {
+        raw.as_bytes().to_vec()
+    } else {
+        let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, compact)
+            .map_err(|_| "icon is not svg or base64".to_string())?
+    };
+    if bytes.len() > MAX_PAGE_ICON {
+        return Err("icon is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn parse_page_blocks(value: &Value) -> Result<Vec<PageBlock>, String> {
+    let mut count = 0;
+    let mut ids = std::collections::HashSet::new();
+    parse_block_list(value, "", 1, &mut count, &mut ids)
+}
+
+fn parse_block_list(
+    value: &Value,
+    path: &str,
+    depth: usize,
+    count: &mut usize,
+    ids: &mut std::collections::HashSet<String>,
+) -> Result<Vec<PageBlock>, String> {
+    let Some(list) = value.as_array() else {
+        return Err(if path.is_empty() {
+            "blocks must be a list".into()
+        } else {
+            format!("block {path}: 'children' must be a list")
+        });
+    };
+    let mut blocks = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        let here = if path.is_empty() {
+            index.to_string()
+        } else {
+            format!("{path}.{index}")
+        };
+        blocks.push(parse_page_block(&here, item, depth, count, ids)?);
+    }
+    Ok(blocks)
+}
+
+fn parse_page_block(
+    path: &str,
+    item: &Value,
+    depth: usize,
+    count: &mut usize,
+    ids: &mut std::collections::HashSet<String>,
+) -> Result<PageBlock, String> {
+    *count += 1;
+    if *count > MAX_PAGE_NODES {
+        return Err("too many blocks".into());
+    }
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "heading" => Ok(PageBlock::Heading(block_text(item, path, "text", 200)?)),
+        "text" => Ok(PageBlock::Text {
+            text: block_text(item, path, "text", MAX_PAGE_TEXT)?,
+            muted: item.get("muted").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "row" => Ok(PageBlock::Row {
+            label: block_text(item, path, "label", 80)?,
+            value: optional_block_text(item, path, "value", 500)?,
+        }),
+        "button" => {
+            let id = block_control_id(item, path, ids)?;
+            Ok(PageBlock::Button {
+                label: block_label(item, path, &id)?,
+                id,
+            })
+        }
+        "toggle" => {
+            let id = block_control_id(item, path, ids)?;
+            Ok(PageBlock::Toggle {
+                label: block_label(item, path, &id)?,
+                on: item.get("on").and_then(Value::as_bool).unwrap_or(false),
+                id,
+            })
+        }
+        "div" => parse_page_div(item, path, depth, count, ids),
+        "svg" => parse_page_svg(item, path),
+        "image" => parse_page_image(item, path),
+        "" => Err(format!("block {path}: missing 'type'")),
+        other => Err(format!("block {path}: unknown type '{other}'")),
+    }
+}
+
+fn parse_page_div(
+    item: &Value,
+    path: &str,
+    depth: usize,
+    count: &mut usize,
+    ids: &mut std::collections::HashSet<String>,
+) -> Result<PageBlock, String> {
+    if depth > MAX_PAGE_DEPTH {
+        return Err(format!("block {path}: nested too deep"));
+    }
+    let children = match item.get("children") {
+        Some(value) => parse_block_list(value, path, depth + 1, count, ids)?,
+        None => Vec::new(),
+    };
+    Ok(PageBlock::Div(PageFrame {
+        axis: page_axis(item, path)?,
+        align: page_align(item, path)?,
+        justify: page_justify(item, path)?,
+        fill: page_fill(item, path)?,
+        gap: page_px(item, path, "gap", 64)?.unwrap_or(0),
+        pad: page_px(item, path, "pad", 48)?.unwrap_or(0),
+        radius: page_px(item, path, "radius", 32)?.unwrap_or(0),
+        grow: item.get("grow").and_then(Value::as_bool).unwrap_or(false),
+        wrap: item.get("wrap").and_then(Value::as_bool).unwrap_or(false),
+        scroll: page_scroll(item, path)?,
+        width: page_px(item, path, "w", 800)?,
+        height: page_px(item, path, "h", 800)?,
+        children,
+    }))
+}
+
+fn parse_page_svg(item: &Value, path: &str) -> Result<PageBlock, String> {
+    let raw = item
+        .get("svg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("block {path}: missing 'svg'"))?;
+    if !raw.starts_with('<') {
+        return Err(format!("block {path}: 'svg' must be svg markup"));
+    }
+    if raw.len() > MAX_PAGE_ICON {
+        return Err(format!("block {path}: 'svg' is too large"));
+    }
+    let size = page_px(item, path, "size", 64)?.unwrap_or(16);
+    if size < 8 {
+        return Err(format!("block {path}: 'size' is too small"));
+    }
+    Ok(PageBlock::Svg {
+        data: raw.as_bytes().to_vec(),
+        size,
+    })
+}
+
+fn parse_page_image(item: &Value, path: &str) -> Result<PageBlock, String> {
+    let src = item
+        .get("src")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("block {path}: missing 'src'"))?;
+    if !(src.starts_with("https://") || src.starts_with("http://")) {
+        return Err(format!("block {path}: 'src' must be an http url"));
+    }
+    if src.len() > 2_000 || src.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(format!("block {path}: 'src' is invalid"));
+    }
+    let width = page_px(item, path, "w", 480)?.unwrap_or(160);
+    let height = page_px(item, path, "h", 480)?.unwrap_or(160);
+    if width < 8 || height < 8 {
+        return Err(format!("block {path}: image is too small"));
+    }
+    Ok(PageBlock::Image {
+        src: src.to_string(),
+        width,
+        height,
+        radius: page_px(item, path, "radius", 32)?.unwrap_or(0),
+    })
+}
+
+fn page_scroll(item: &Value, path: &str) -> Result<PageScroll, String> {
+    match item.get("scroll").and_then(Value::as_str) {
+        None | Some("none") => Ok(PageScroll::None),
+        Some("x") => Ok(PageScroll::X),
+        Some("y") => Ok(PageScroll::Y),
+        Some(other) => Err(format!("block {path}: unknown scroll '{other}'")),
+    }
+}
+
+fn page_axis(item: &Value, path: &str) -> Result<PageAxis, String> {
+    match item.get("dir").and_then(Value::as_str) {
+        None | Some("col" | "column") => Ok(PageAxis::Column),
+        Some("row") => Ok(PageAxis::Row),
+        Some(other) => Err(format!("block {path}: unknown dir '{other}'")),
+    }
+}
+
+fn page_align(item: &Value, path: &str) -> Result<PageAlign, String> {
+    match item.get("align").and_then(Value::as_str) {
+        None | Some("stretch") => Ok(PageAlign::Stretch),
+        Some("start") => Ok(PageAlign::Start),
+        Some("center") => Ok(PageAlign::Center),
+        Some("end") => Ok(PageAlign::End),
+        Some(other) => Err(format!("block {path}: unknown align '{other}'")),
+    }
+}
+
+fn page_justify(item: &Value, path: &str) -> Result<PageJustify, String> {
+    match item.get("justify").and_then(Value::as_str) {
+        None | Some("start") => Ok(PageJustify::Start),
+        Some("center") => Ok(PageJustify::Center),
+        Some("end") => Ok(PageJustify::End),
+        Some("between") => Ok(PageJustify::Between),
+        Some(other) => Err(format!("block {path}: unknown justify '{other}'")),
+    }
+}
+
+fn page_fill(item: &Value, path: &str) -> Result<PageFill, String> {
+    match item.get("bg").and_then(Value::as_str) {
+        None | Some("none") => Ok(PageFill::None),
+        Some("elevated") => Ok(PageFill::Elevated),
+        Some("surface") => Ok(PageFill::Surface),
+        Some("accent") => Ok(PageFill::Accent),
+        Some("soft") => Ok(PageFill::Soft),
+        Some(other) => Err(format!("block {path}: unknown bg '{other}'")),
+    }
+}
+
+fn page_px(item: &Value, path: &str, key: &str, max: u16) -> Result<Option<u16>, String> {
+    let Some(value) = item.get(key) else {
+        return Ok(None);
+    };
+    let n = value
+        .as_u64()
+        .ok_or_else(|| format!("block {path}: '{key}' must be a number"))?;
+    if n > u64::from(max) {
+        return Err(format!("block {path}: '{key}' is too large"));
+    }
+    Ok(Some(n as u16))
+}
+
+fn block_text(item: &Value, path: &str, key: &str, max: usize) -> Result<String, String> {
+    let text = item
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("block {path}: missing '{key}'"))?;
+    if text.chars().count() > max {
+        return Err(format!("block {path}: '{key}' is too long"));
+    }
+    Ok(text.to_string())
+}
+
+fn optional_block_text(item: &Value, path: &str, key: &str, max: usize) -> Result<String, String> {
+    let Some(text) = item.get(key).and_then(Value::as_str) else {
+        return Ok(String::new());
+    };
+    let text = text.trim();
+    if text.chars().count() > max {
+        return Err(format!("block {path}: '{key}' is too long"));
+    }
+    Ok(text.to_string())
+}
+
+fn block_label(item: &Value, path: &str, id: &str) -> Result<String, String> {
+    match item.get("label").and_then(Value::as_str).map(str::trim) {
+        Some(text) if !text.is_empty() => {
+            if text.chars().count() > 80 {
+                return Err(format!("block {path}: 'label' is too long"));
+            }
+            Ok(text.to_string())
+        }
+        _ => Ok(id.to_string()),
+    }
+}
+
+fn block_control_id(
+    item: &Value,
+    path: &str,
+    ids: &mut std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("block {path}: missing 'id'"))?;
+    if !is_page_token(id) {
+        return Err(format!("block {path}: invalid id"));
+    }
+    if !ids.insert(id.to_string()) {
+        return Err(format!("block {path}: duplicate id '{id}'"));
+    }
+    Ok(id.to_string())
+}
+
+fn is_page_token(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn page_event_json(event: &PageEvent) -> Value {
+    match event.kind {
+        PageEventKind::Click => json!({
+            "pageId": event.page_id,
+            "id": event.control_id,
+            "kind": "click",
+        }),
+        PageEventKind::Toggle(on) => json!({
+            "pageId": event.page_id,
+            "id": event.control_id,
+            "kind": "toggle",
+            "on": on,
+        }),
     }
 }
 
@@ -492,5 +931,138 @@ mod tests {
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].path, "a");
         assert_eq!(labels[0].cover, "bg.jpg");
+    }
+
+    #[test]
+    fn a_page_accepts_svg_and_blocks() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "icon": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            "open": true,
+            "blocks": [
+                { "type": "heading", "text": "Hello" },
+                { "type": "text", "text": "Quiet", "muted": true },
+                { "type": "row", "label": "Port", "value": "COM5" },
+                { "type": "button", "id": "scan", "label": "Scan" },
+                { "type": "toggle", "id": "invert", "label": "Invert", "on": true }
+            ]
+        });
+        let page = parse_page_registration(&raw).unwrap();
+        assert!(page.open);
+        assert!(page.icon_svg.starts_with(b"<svg"));
+        assert_eq!(page.blocks.len(), 5);
+        assert!(matches!(page.blocks[3], PageBlock::Button { ref id, .. } if id == "scan"));
+    }
+
+    #[test]
+    fn a_page_icon_may_be_base64() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "icon": "PHN2Zy8+"
+        });
+        let page = parse_page_registration(&raw).unwrap();
+        assert_eq!(page.icon_svg, b"<svg/>");
+    }
+
+    #[test]
+    fn an_unknown_block_is_rejected() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [{ "type": "web" }]
+        });
+        let error = parse_page_registration(&raw).unwrap_err();
+        assert!(error.contains("unknown type"));
+    }
+
+    #[test]
+    fn a_div_keeps_a_nested_button() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [{
+                "type": "div",
+                "dir": "row",
+                "align": "center",
+                "gap": 8,
+                "bg": "elevated",
+                "children": [
+                    { "type": "svg", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", "size": 16 },
+                    { "type": "button", "id": "play", "label": "Play" }
+                ]
+            }]
+        });
+        let page = parse_page_registration(&raw).unwrap();
+        let PageBlock::Div(frame) = &page.blocks[0] else {
+            panic!("expected a div");
+        };
+        assert_eq!(frame.axis, crate::ui::session::PageAxis::Row);
+        assert!(matches!(frame.children[1], PageBlock::Button { ref id, .. } if id == "play"));
+    }
+
+    #[test]
+    fn an_image_must_be_an_http_url() {
+        let ok = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [{
+                "type": "div",
+                "dir": "row",
+                "scroll": "x",
+                "children": [{
+                    "type": "image",
+                    "src": "https://cdn-images.dzcdn.net/images/cover/abc/500x500-000000-80-0-0.jpg",
+                    "w": 164,
+                    "h": 164,
+                    "radius": 4
+                }]
+            }]
+        });
+        let page = parse_page_registration(&ok).unwrap();
+        let PageBlock::Div(frame) = &page.blocks[0] else {
+            panic!("expected a div");
+        };
+        assert_eq!(frame.scroll, crate::ui::session::PageScroll::X);
+        assert!(
+            matches!(frame.children[0], PageBlock::Image { ref src, .. } if src.starts_with("https://"))
+        );
+
+        let file = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [{ "type": "image", "src": "C:/covers/a.jpg" }]
+        });
+        assert!(parse_page_registration(&file).is_err());
+    }
+
+    #[test]
+    fn a_nested_duplicate_id_is_rejected() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [{
+                "type": "div",
+                "children": [
+                    { "type": "button", "id": "go" },
+                    { "type": "div", "children": [{ "type": "toggle", "id": "go" }] }
+                ]
+            }]
+        });
+        assert!(parse_page_registration(&raw).is_err());
+    }
+
+    #[test]
+    fn a_duplicate_control_id_is_rejected() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [
+                { "type": "button", "id": "go" },
+                { "type": "toggle", "id": "go" }
+            ]
+        });
+        assert!(parse_page_registration(&raw).is_err());
     }
 }

@@ -119,12 +119,16 @@ pub(crate) fn view_to_stored(view: &LibraryView) -> String {
         LibraryView::All => STORED_VIEW_ALL.into(),
         LibraryView::Liked => STORED_VIEW_LIKED.into(),
         LibraryView::Playlist(id) => id.clone(),
+        LibraryView::PluginPage(id) => format!("@plugin:{}", id),
     }
 }
 
 pub(crate) fn stored_view(stored: Option<&str>, playlists: &[Playlist]) -> LibraryView {
     match stored {
         Some(STORED_VIEW_LIKED) => LibraryView::Liked,
+        Some(id) if id.starts_with("@plugin:") => {
+            LibraryView::PluginPage(id.strip_prefix("@plugin:").unwrap().to_string())
+        }
         Some(id) if playlists.iter().any(|playlist| playlist.id == id) => {
             LibraryView::Playlist(id.to_string())
         }
@@ -173,6 +177,7 @@ pub(crate) fn view_key(view: &LibraryView) -> String {
         LibraryView::All => "all".into(),
         LibraryView::Liked => "liked".into(),
         LibraryView::Playlist(id) => format!("playlist:{id}"),
+        LibraryView::PluginPage(id) => format!("plugin-page:{id}"),
     }
 }
 
