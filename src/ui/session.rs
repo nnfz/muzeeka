@@ -137,12 +137,38 @@ pub enum PageBlock {
         height: u16,
         radius: u16,
     },
+    /// A full track row, drawn like one in the library list. Clicks arrive as `click`.
+    Track {
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: u32,
+        cover: Option<String>,
+        current: bool,
+        liked: Option<bool>,
+    },
+    /// The library like heart. Presses arrive as `toggle`.
+    Like {
+        id: String,
+        liked: bool,
+    },
+    /// A sidebar-style playlist button. Clicks arrive as `click`.
+    Playlist {
+        id: String,
+        name: String,
+        count: u32,
+        cover: Option<String>,
+        active: bool,
+    },
 }
 
 impl PageBlock {
     fn contains_button(&self, control_id: &str) -> bool {
         match self {
-            Self::Button { id, .. } => id == control_id,
+            Self::Button { id, .. } | Self::Track { id, .. } | Self::Playlist { id, .. } => {
+                id == control_id
+            }
             Self::Div(frame) => frame
                 .children
                 .iter()
@@ -156,6 +182,18 @@ impl PageBlock {
             Self::Toggle { id, on, .. } if id == control_id => {
                 *on = !*on;
                 Some(*on)
+            }
+            Self::Like { id, liked } if id == control_id => {
+                *liked = !*liked;
+                Some(*liked)
+            }
+            Self::Track {
+                id,
+                liked: Some(liked),
+                ..
+            } if id == control_id => {
+                *liked = !*liked;
+                Some(*liked)
             }
             Self::Div(frame) => {
                 for child in &mut frame.children {

@@ -1,5 +1,6 @@
 pub mod accent;
 pub mod catalog;
+pub mod components;
 pub mod copy_cursor;
 pub mod cover;
 pub mod download_ui;

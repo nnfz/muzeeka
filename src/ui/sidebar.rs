@@ -967,79 +967,57 @@ impl MainWindow {
                     cx,
                 ))
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .gap(px(if density == PlaylistDensity::Compact {
-                        0.
-                    } else {
-                        2.
-                    }))
-                    .child(if editing {
-                        div()
-                            .flex()
-                            .w_full()
-                            .h(px(20.))
-                            .px(px(4.))
-                            .rounded(px(3.))
-                            .bg(theme::bg_elevated())
-                            .border_1()
-                            .border_color(theme::accent())
-                            .on_mouse_down(MouseButton::Left, |_: &gpui::MouseDownEvent, _, cx| {
+            .child(crate::ui::components::playlist_text(
+                if editing {
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(20.))
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .bg(theme::bg_elevated())
+                        .border_1()
+                        .border_color(theme::accent())
+                        .on_mouse_down(MouseButton::Left, |_: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_: &gpui::MouseUpEvent, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(self.rename_field.clone())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("playlist-name-{}", playlist.id)))
+                        .text_size(px(12.))
+                        .when(density != PlaylistDensity::Nano, |name| {
+                            name.line_height(px(14.))
+                        })
+                        .font_weight(if density == PlaylistDensity::Normal {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::SEMIBOLD
+                        })
+                        .text_color(name_color)
+                        .truncate()
+                        .child(playlist.name)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                if event.click_count < 2 {
+                                    return;
+                                }
                                 cx.stop_propagation();
-                            })
-                            .on_mouse_up(MouseButton::Left, |_: &gpui::MouseUpEvent, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .child(self.rename_field.clone())
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(SharedString::from(format!("playlist-name-{}", playlist.id)))
-                            .text_size(px(12.))
-                            .when(density != PlaylistDensity::Nano, |name| {
-                                name.line_height(px(14.))
-                            })
-                            .font_weight(if density == PlaylistDensity::Normal {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::SEMIBOLD
-                            })
-                            .text_color(name_color)
-                            .truncate()
-                            .child(playlist.name)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(
-                                    move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                        if event.click_count < 2 {
-                                            return;
-                                        }
-                                        cx.stop_propagation();
-                                        this.armed_ui = None;
-                                        this.press_at = None;
-                                        this.begin_rename(rename_id.clone(), window, cx);
-                                    },
-                                ),
-                            )
-                            .into_any_element()
-                    })
-                    .when(density != PlaylistDensity::Nano, |col| {
-                        col.child(
-                            div()
-                                .text_size(px(10.))
-                                .when(density != PlaylistDensity::Nano, |count| {
-                                    count.line_height(px(12.))
-                                })
-                                .text_color(theme::text_muted())
-                                .child(count_label(count)),
+                                this.armed_ui = None;
+                                this.press_at = None;
+                                this.begin_rename(rename_id.clone(), window, cx);
+                            }),
                         )
-                    }),
-            )
+                        .into_any_element()
+                },
+                (density != PlaylistDensity::Nano).then(|| count_label(count)),
+                density == PlaylistDensity::Compact,
+            ))
             .when(
                 show_bars && !editing && density == PlaylistDensity::Nano,
                 |row| {

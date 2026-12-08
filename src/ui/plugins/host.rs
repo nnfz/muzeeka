@@ -478,6 +478,39 @@ fn parse_page_block(
         "div" => parse_page_div(item, path, depth, count, ids),
         "svg" => parse_page_svg(item, path),
         "image" => parse_page_image(item, path),
+        "track" => {
+            let id = block_control_id(item, path, ids)?;
+            Ok(PageBlock::Track {
+                title: block_text(item, path, "title", 200)?,
+                artist: optional_block_text(item, path, "artist", 200)?,
+                album: optional_block_text(item, path, "album", 200)?,
+                duration: u32::from(page_px(item, path, "duration", u16::MAX)?.unwrap_or(0)),
+                cover: optional_http_url(item, path, "cover")?,
+                current: item
+                    .get("current")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                liked: item.get("liked").and_then(Value::as_bool),
+                id,
+            })
+        }
+        "like" => {
+            let id = block_control_id(item, path, ids)?;
+            Ok(PageBlock::Like {
+                liked: item.get("liked").and_then(Value::as_bool).unwrap_or(false),
+                id,
+            })
+        }
+        "playlist" => {
+            let id = block_control_id(item, path, ids)?;
+            Ok(PageBlock::Playlist {
+                name: block_text(item, path, "name", 120)?,
+                count: u32::from(page_px(item, path, "count", u16::MAX)?.unwrap_or(0)),
+                cover: optional_http_url(item, path, "cover")?,
+                active: item.get("active").and_then(Value::as_bool).unwrap_or(false),
+                id,
+            })
+        }
         "" => Err(format!("block {path}: missing 'type'")),
         other => Err(format!("block {path}: unknown type '{other}'")),
     }
@@ -561,6 +594,22 @@ fn parse_page_image(item: &Value, path: &str) -> Result<PageBlock, String> {
         height,
         radius: page_px(item, path, "radius", 32)?.unwrap_or(0),
     })
+}
+
+fn optional_http_url(item: &Value, path: &str, key: &str) -> Result<Option<String>, String> {
+    let Some(src) = item.get(key).and_then(Value::as_str).map(str::trim) else {
+        return Ok(None);
+    };
+    if src.is_empty() {
+        return Ok(None);
+    }
+    if !(src.starts_with("https://") || src.starts_with("http://"))
+        || src.len() > 2_000
+        || src.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(format!("block {path}: '{key}' must be an http url"));
+    }
+    Ok(Some(src.to_string()))
 }
 
 fn page_scroll(item: &Value, path: &str) -> Result<PageScroll, String> {
@@ -1064,5 +1113,53 @@ mod tests {
             ]
         });
         assert!(parse_page_registration(&raw).is_err());
+    }
+
+    #[test]
+    fn library_blocks_are_parsed() {
+        let raw = json!({
+            "id": "panel",
+            "name": "Panel",
+            "blocks": [
+                {
+                    "type": "track", "id": "t1", "title": "Song", "artist": "Band",
+                    "album": "LP", "duration": 215, "current": true, "liked": false,
+                    "cover": "https://example.com/a.jpg"
+                },
+                { "type": "like", "id": "l1", "liked": true },
+                { "type": "playlist", "id": "p1", "name": "Mix", "count": 3, "active": true }
+            ]
+        });
+        let page = parse_page_registration(&raw).unwrap();
+        assert!(matches!(
+            page.blocks[0],
+            PageBlock::Track { ref id, duration: 215, current: true, liked: Some(false), .. } if id == "t1"
+        ));
+        assert!(matches!(
+            page.blocks[1],
+            PageBlock::Like { liked: true, .. }
+        ));
+        assert!(matches!(
+            page.blocks[2],
+            PageBlock::Playlist {
+                count: 3,
+                active: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_track_needs_a_title_and_an_http_cover() {
+        let no_title = json!({
+            "id": "panel", "name": "Panel",
+            "blocks": [{ "type": "track", "id": "t1" }]
+        });
+        assert!(parse_page_registration(&no_title).is_err());
+        let file_cover = json!({
+            "id": "panel", "name": "Panel",
+            "blocks": [{ "type": "track", "id": "t1", "title": "S", "cover": "C:/a.jpg" }]
+        });
+        assert!(parse_page_registration(&file_cover).is_err());
     }
 }

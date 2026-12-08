@@ -3,11 +3,14 @@ use gpui::{
     IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, Styled,
 };
 
+use crate::ui::components::{playlist_text, track_title_cell};
+use crate::ui::cover::cover_art;
 use crate::ui::main_window::MainWindow;
 use crate::ui::session::{
     self, PageAlign, PageAxis, PageBlock, PageFill, PageFrame, PageJustify, PageScroll, PluginPage,
 };
 use crate::ui::theme;
+use crate::ui::track_list::like_face;
 
 impl MainWindow {
     pub(crate) fn plugin_page_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -115,7 +118,237 @@ impl MainWindow {
                 height,
                 radius,
             } => page_image(src, *width, *height, *radius),
+            PageBlock::Track {
+                id,
+                title,
+                artist,
+                album,
+                duration,
+                cover,
+                current,
+                liked,
+            } => self.page_track(
+                page_id,
+                id,
+                title,
+                artist,
+                album,
+                *duration,
+                cover.as_deref(),
+                *current,
+                *liked,
+                cx,
+            ),
+            PageBlock::Like { id, liked } => self.page_like(page_id, id, *liked, cx),
+            PageBlock::Playlist {
+                id,
+                name,
+                count,
+                cover,
+                active,
+            } => self.page_playlist(page_id, id, name, *count, cover.as_deref(), *active, cx),
         }
+    }
+
+    /// A library-style heart whose presses come back to the plugin as `toggle`.
+    fn page_like(
+        &self,
+        page_id: &str,
+        control_id: &str,
+        liked: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let element_id = SharedString::from(format!("page-like-{page_id}-{control_id}"));
+        let page = page_id.to_string();
+        let control = control_id.to_string();
+        let handlers = self.like_handlers_with(element_id, false, cx, move |this, cx| {
+            this.session.update(cx, |session, cx| {
+                session.plugin_page_toggle(&page, &control);
+                cx.notify();
+            });
+        });
+        like_face(handlers, liked, 22., 14., theme::text_muted(), false)
+    }
+
+    /// A library-style track row. A click sends `click`; the heart sends `toggle`.
+    #[allow(clippy::too_many_arguments)]
+    fn page_track(
+        &self,
+        page_id: &str,
+        control_id: &str,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration: u32,
+        cover: Option<&str>,
+        current: bool,
+        liked: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let element_id = SharedString::from(format!("page-track-{page_id}-{control_id}"));
+        let hover_id = element_id.clone();
+        let arm_id = element_id.clone();
+        let release_id = element_id.clone();
+        let hovered = self.hovered_ui.as_ref() == Some(&element_id);
+        let cover_el = match cover {
+            Some(src) => page_image(src, 40, 40, 4),
+            None => cover_art(None, 40.),
+        };
+        let like = liked.map(|liked| {
+            let like_id = SharedString::from(format!("page-track-like-{page_id}-{control_id}"));
+            let page = page_id.to_string();
+            let control = control_id.to_string();
+            let handlers = self.like_handlers_with(like_id, true, cx, move |this, cx| {
+                this.session.update(cx, |session, cx| {
+                    session.plugin_page_toggle(&page, &control);
+                    cx.notify();
+                });
+            });
+            like_face(handlers, liked, 22., 14., theme::text_muted(), true)
+        });
+        let page = page_id.to_string();
+        let control = control_id.to_string();
+        div()
+            .id(element_id)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(52.))
+            .min_h(px(52.))
+            .px(px(8.))
+            .rounded_md()
+            .cursor_pointer()
+            .when(current, |row| row.bg(theme::accent_soft()))
+            .when(!current && hovered, |row| row.bg(theme::hover()))
+            .on_hover(Self::hover_listener(hover_id, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _cx| {
+                    this.arm(arm_id.clone(), false);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if !this.armed(release_id.as_ref()) {
+                        return;
+                    }
+                    this.session.update(cx, |session, cx| {
+                        session.plugin_page_activate(&page, &control);
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(track_title_cell(
+                cover_el,
+                title.to_string(),
+                artist.to_string(),
+                current,
+            ))
+            .when(!album.is_empty(), |row| {
+                row.child(
+                    div()
+                        .w(px(160.))
+                        .flex_shrink_0()
+                        .mr(px(6.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .whitespace_nowrap()
+                        .truncate()
+                        .child(album.to_string()),
+                )
+            })
+            .when_some(like, |row, like| row.child(like))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(44.))
+                    .text_right()
+                    .text_size(px(12.))
+                    .text_color(theme::text_muted())
+                    .child(session::format_time(f64::from(duration))),
+            )
+            .into_any_element()
+    }
+
+    /// A sidebar-style playlist button. A click sends `click`.
+    #[allow(clippy::too_many_arguments)]
+    fn page_playlist(
+        &self,
+        page_id: &str,
+        control_id: &str,
+        name: &str,
+        count: u32,
+        cover: Option<&str>,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let element_id = SharedString::from(format!("page-playlist-{page_id}-{control_id}"));
+        let hover_id = element_id.clone();
+        let arm_id = element_id.clone();
+        let release_id = element_id.clone();
+        let hovered = self.hovered_ui.as_ref() == Some(&element_id);
+        let cover_el = match cover {
+            Some(src) => page_image(src, 38, 38, 4),
+            None => cover_art(None, 38.),
+        };
+        let name_color = if active {
+            theme::accent()
+        } else {
+            theme::text()
+        };
+        let label = if count == 1 {
+            "1 track".to_string()
+        } else {
+            format!("{count} tracks")
+        };
+        let page = page_id.to_string();
+        let control = control_id.to_string();
+        div()
+            .id(element_id)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .px(px(6.))
+            .py(px(6.))
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::accent_soft()))
+            .when(!active && hovered, |row| row.bg(theme::hover()))
+            .on_hover(Self::hover_listener(hover_id, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseDownEvent, _, _cx| {
+                    this.arm(arm_id.clone(), false);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                    if !this.armed(release_id.as_ref()) {
+                        return;
+                    }
+                    this.session.update(cx, |session, cx| {
+                        session.plugin_page_activate(&page, &control);
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(cover_el)
+            .child(playlist_text(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(14.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(name_color)
+                    .truncate()
+                    .child(name.to_string())
+                    .into_any_element(),
+                Some(label),
+                false,
+            ))
+            .into_any_element()
     }
 
     fn page_div(

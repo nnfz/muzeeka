@@ -811,59 +811,12 @@ impl MainWindow {
 
     fn title_cell(&self, track: &Track, current: bool) -> AnyElement {
         let _lyric_file = track.lyrics.as_deref();
-        div()
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .mr(px(COL_GAP))
-            .items_center()
-            .gap(px(10.))
-            .child(cover_art(track.cover.as_deref(), 40.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .top(px(1.))
-                    .gap(px(2.))
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            // The paint layer is the line box. 13px Google Sans
-                            // needs ~16.3px and a Segoe UI fallback ~17.3px, so
-                            // 15px shaved the bottoms of letters.
-                            .h(px(18.))
-                            .flex_shrink_0()
-                            .text_size(px(13.))
-                            .line_height(px(18.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if current {
-                                theme::accent()
-                            } else {
-                                theme::text()
-                            })
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(track.title.clone()),
-                    )
-                    .child(
-                        div()
-                            // 18 + 17 line boxes sit 3px further apart than the
-                            // old 15 + 14 ones. This cancels that, so the
-                            // baselines stay put while descenders still fit.
-                            .mt(px(-3.))
-                            .h(px(17.))
-                            .flex_shrink_0()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(theme::text_muted())
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(track.artist.clone()),
-                    ),
-            )
-            .into_any_element()
+        crate::ui::components::track_title_cell(
+            cover_art(track.cover.as_deref(), 40.),
+            track.title.clone(),
+            track.artist.clone(),
+            current,
+        )
     }
 
     fn duration_cell(
@@ -933,6 +886,23 @@ impl MainWindow {
         stop_row_click: bool,
         cx: &mut Context<Self>,
     ) -> LikeHandlers {
+        self.like_handlers_with(id, stop_row_click, cx, move |this, cx| {
+            this.session.update(cx, |session, cx| {
+                session.toggle_like(track_id);
+                cx.notify();
+            });
+        })
+    }
+
+    /// Like heart wiring with a custom toggle action, so plugin pages can reuse
+    /// the same heart without a library track behind it.
+    pub(crate) fn like_handlers_with(
+        &self,
+        id: SharedString,
+        stop_row_click: bool,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut MainWindow, &mut Context<MainWindow>) + 'static,
+    ) -> LikeHandlers {
         let hovered = self.hovered_ui.as_ref() == Some(&id);
         let pressed = self.pressed_ui.as_ref() == Some(&id);
         let button_id = id.clone();
@@ -952,10 +922,7 @@ impl MainWindow {
             if !this.armed(&release_id) {
                 return;
             }
-            this.session.update(cx, |session, cx| {
-                session.toggle_like(track_id);
-                cx.notify();
-            });
+            toggle(this, cx);
         });
         let on_hover = Self::hover_listener(id, cx);
         LikeHandlers {
