@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::ui::lyrics::{self, SyncType};
 use crate::ui::lyrics_store::{fold, identity_matches, plain_text_to_ttml};
+use crate::ui::lyricsfile;
 
 const USER_AGENT: &str = "Muzeeka/0.1.0";
 const ITUNES_SEARCH: &str = "https://itunes.apple.com/search";
@@ -19,7 +20,13 @@ const LYRICS_PLUS_HOSTS: [&str; 3] = [
     "https://lyricsplus.binimum.org",
     "https://lyricsplus.prjktla.workers.dev",
 ];
-const LYRICS_PLUS_SOURCES: &str = "apple,lyricsplus,musixmatch-word,qq,musixmatch";
+const LYRICS_PLUS_SOURCES: [&str; 5] = [
+    "apple",
+    "lyricsplus",
+    "musixmatch-word",
+    "qq",
+    "musixmatch",
+];
 const LRCLIB_GET: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 
@@ -208,7 +215,7 @@ pub(crate) fn fetch(query: Query) -> Result<Option<String>, String> {
         return Ok(None);
     }
     log_line(format!(
-        "search album=\"{album}\" duration={duration} · sources paxsenix, lrc.red, zarz, lyrics+, lrclib · prefer word, then line, then plain"
+        "search album=\"{album}\" duration={duration} · parallel sources paxsenix, lrc.red, zarz, lyrics+, lrclib · prefer word, then line, then plain"
     ));
     let apple_id: Arc<OnceLock<Option<u64>>> = Arc::new(OnceLock::new());
     let (tx, rx) = mpsc::channel::<(usize, Outcome)>();
@@ -250,20 +257,17 @@ fn decide(outcomes: &[Option<Outcome>]) -> Option<Result<Option<String>, String>
             _ => None,
         })
         .min_by_key(|(key, _)| *key);
-    let mut pending = outcomes
-        .iter()
-        .enumerate()
-        .filter(|(_, outcome)| outcome.is_none())
-        .map(|(index, _)| index);
+    let pending = outcomes.iter().any(|outcome| outcome.is_none());
     match best {
-        Some((key, text)) => {
-            let beatable = pending.any(|index| (Tier::Word, index) < key);
-            (!beatable).then(|| Ok(Some(text.clone())))
+        // Word sync is the best tier any source can return, so the rest of
+        // the searches do not hold the answer. Line and plain still wait:
+        // a slower source may come back with words.
+        Some(((tier, _), text)) if !pending || tier == Tier::Word => {
+            Some(Ok(Some(text.clone())))
         }
+        Some(_) => None,
+        None if pending => None,
         None => {
-            if pending.next().is_some() {
-                return None;
-            }
             let all_failed = outcomes
                 .iter()
                 .all(|outcome| matches!(outcome, Some(Err(_))));
@@ -941,7 +945,7 @@ struct PlusElement {
 
 fn lyrics_plus(query: &Query) -> Result<Option<String>, String> {
     let mut params = format!(
-        "title={}&artist={}&source={LYRICS_PLUS_SOURCES}",
+        "title={}&artist={}",
         enc(&query.title),
         enc(&query.artist),
     );
@@ -956,15 +960,43 @@ fn lyrics_plus(query: &Query) -> Result<Option<String>, String> {
         params.push_str(&format!("&duration={}", query.duration_secs));
     }
     log_line(format!(
-        "lyrics+ title={:?} artist={:?} album={:?} duration={}s sources={LYRICS_PLUS_SOURCES}",
+        "lyrics+ title={:?} artist={:?} album={:?} duration={}s sources={}",
         query.title.trim(),
         query.artist.trim(),
         query.album.as_deref().unwrap_or(""),
-        query.duration_secs
+        query.duration_secs,
+        LYRICS_PLUS_SOURCES.join(", ")
     ));
+    let (tx, rx) = mpsc::channel();
+    for (index, source) in LYRICS_PLUS_SOURCES.into_iter().enumerate() {
+        let tx = tx.clone();
+        let query = query.clone();
+        let params = params.clone();
+        std::thread::spawn(move || {
+            let outcome = lyrics_plus_one(&query, &params, source);
+            let _ = tx.send((index, outcome));
+        });
+    }
+    drop(tx);
+    let mut outcomes = vec![None; LYRICS_PLUS_SOURCES.len()];
+    while let Ok((index, outcome)) = rx.recv() {
+        log_line(format!(
+            "lyrics+ {} finished {}",
+            LYRICS_PLUS_SOURCES[index], outcome_detail(&outcome)
+        ));
+        outcomes[index] = Some(outcome);
+        if let Some(answer) = decide(&outcomes) {
+            return answer;
+        }
+    }
+    decide(&outcomes).unwrap_or(Ok(None))
+}
+
+fn lyrics_plus_one(query: &Query, params: &str, source: &str) -> Outcome {
+    set_label(query);
     let mut last = Ok(None);
     for host in LYRICS_PLUS_HOSTS {
-        let url = format!("{host}/v2/lyrics/get?{params}");
+        let url = format!("{host}/v2/lyrics/get?{params}&source={source}");
         match get_json::<PlusLyrics>(&url, TIMEOUT_SECS) {
             Ok(Some(body)) => {
                 let kind = body.kind.clone().unwrap_or_default();
@@ -972,20 +1004,22 @@ fn lyrics_plus(query: &Query) -> Result<Option<String>, String> {
                 let ttml = plus_to_ttml(body);
                 log_line(match &ttml {
                     Some(text) => format!(
-                        "{host} type={kind} lines={count} → {} chars · {}",
+                        "{host} source={source} type={kind} lines={count} → {} chars · {}",
                         text.len(),
                         lyric_sample(text)
                     ),
-                    None => format!("{host} type={kind} lines={count} → empty"),
+                    None => format!("{host} source={source} type={kind} lines={count} → empty"),
                 });
-                return Ok(ttml);
+                return Ok(ttml.and_then(|text| {
+                    classify(&text, query.duration_secs).map(|tier| (tier, text))
+                }));
             }
             Ok(None) => {
-                log_line(format!("{host} no result"));
+                log_line(format!("{host} source={source} no result"));
                 last = Ok(None);
             }
             Err(error) => {
-                log_line(format!("{host} {error}"));
+                log_line(format!("{host} source={source} {error}"));
                 last = Err(error);
             }
         }
@@ -1047,6 +1081,10 @@ struct LrclibTrack {
     instrumental: Option<bool>,
     plain_lyrics: Option<String>,
     synced_lyrics: Option<String>,
+    /// Lyricsfile 1.0 YAML. Word times exist only here; `synced_lyrics` is the
+    /// line LRC derived from it. Missing on older responses.
+    #[serde(default)]
+    lyricsfile: Option<String>,
 }
 
 fn lrclib(query: &Query) -> Result<Option<String>, String> {
@@ -1157,19 +1195,89 @@ fn lrclib_candidate(track: LrclibTrack, query: &Query) -> Result<((Tier, u32), S
         .filter(|secs| *secs > 0)
         .unwrap_or(query.duration_secs)
         .saturating_mul(1000);
-    let Some(ttml) = track
+    let legacy = track
         .synced_lyrics
         .as_deref()
         .filter(|text| !text.trim().is_empty())
         .and_then(|text| lrc_to_ttml(text, song_ms))
-        .or_else(|| track.plain_lyrics.as_deref().and_then(plain_to_ttml))
-    else {
+        .or_else(|| track.plain_lyrics.as_deref().and_then(plain_to_ttml));
+    let from_file = track
+        .lyricsfile
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| lyricsfile_ttml(text, song_ms));
+    let Some(ttml) = (match from_file {
+        Some(LyricsfileRead::Instrumental) => return Err("instrumental".to_string()),
+        Some(LyricsfileRead::Invalid) => {
+            log_line("lrclib lyricsfile unreadable, using synced or plain");
+            legacy
+        }
+        Some(LyricsfileRead::Ttml(ttml)) => prefer_ttml(ttml, legacy, query.duration_secs),
+        Some(LyricsfileRead::Empty) | None => legacy,
+    }) else {
         return Err("no lyrics text".to_string());
     };
     let Some(tier) = classify(&ttml, query.duration_secs) else {
         return Err("no sung words".to_string());
     };
     Ok(((tier, distance), ttml))
+}
+
+enum LyricsfileRead {
+    Ttml(String),
+    Instrumental,
+    Empty,
+    Invalid,
+}
+
+fn lyricsfile_ttml(document: &str, song_ms: u32) -> LyricsfileRead {
+    match lyricsfile::parse(document, song_ms) {
+        lyricsfile::Lyricsfile::Invalid => LyricsfileRead::Invalid,
+        lyricsfile::Lyricsfile::Instrumental => LyricsfileRead::Instrumental,
+        lyricsfile::Lyricsfile::Document { lines, plain } => {
+            let built: Vec<Line> = lines
+                .into_iter()
+                .map(|line| Line {
+                    start_ms: line.start_ms,
+                    end_ms: line.end_ms,
+                    text: line.text,
+                    words: line
+                        .words
+                        .into_iter()
+                        .map(|word| Word {
+                            start_ms: word.start_ms,
+                            end_ms: word.end_ms,
+                            text: word.text,
+                        })
+                        .collect(),
+                    background: Vec::new(),
+                    agent: None,
+                })
+                .collect();
+            if let Some(ttml) = lines_to_ttml(&built) {
+                return LyricsfileRead::Ttml(ttml);
+            }
+            if let Some(ttml) = plain.as_deref().and_then(plain_to_ttml) {
+                return LyricsfileRead::Ttml(ttml);
+            }
+            LyricsfileRead::Empty
+        }
+    }
+}
+
+/// Keep the Lyricsfile when it is at least as synced as the legacy LRC or plain
+/// text. A broken file can be plain-only while `syncedLyrics` still has times.
+fn prefer_ttml(primary: String, fallback: Option<String>, duration_secs: u32) -> Option<String> {
+    let Some(fallback) = fallback else {
+        return Some(primary);
+    };
+    let primary_tier = classify(&primary, duration_secs);
+    let fallback_tier = classify(&fallback, duration_secs);
+    match (primary_tier, fallback_tier) {
+        (Some(primary_tier), Some(fallback_tier)) if fallback_tier < primary_tier => Some(fallback),
+        (None, Some(_)) => Some(fallback),
+        _ => Some(primary),
+    }
 }
 
 // ---------------------------------------------------------------- TTML output
@@ -1455,7 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_earlier_sources_that_could_still_win() {
+    fn a_word_hit_does_not_wait_for_the_other_sources() {
         let outcomes = vec![
             None,
             Some(Ok(None)),
@@ -1467,15 +1575,15 @@ mod tests {
         let outcomes = vec![hit(Tier::Word), None, None, None, None];
         assert_eq!(decide(&outcomes), Some(Ok(Some("Word".into()))));
         let outcomes = vec![hit(Tier::Line), None, None, hit(Tier::Word), None];
-        assert!(decide(&outcomes).is_none());
+        assert_eq!(decide(&outcomes), Some(Ok(Some("Word".into()))));
         let outcomes = vec![
-            hit(Tier::Line),
-            Some(Ok(None)),
-            Some(Ok(None)),
-            hit(Tier::Word),
+            None,
+            Some(Ok(Some((Tier::Word, "earlier".into())))),
+            None,
+            Some(Ok(Some((Tier::Word, "later".into())))),
             None,
         ];
-        assert_eq!(decide(&outcomes), Some(Ok(Some("Word".into()))));
+        assert_eq!(decide(&outcomes), Some(Ok(Some("earlier".into()))));
     }
 
     #[test]
@@ -1485,5 +1593,171 @@ mod tests {
         assert_eq!(decide(&outcomes), Some(Err("down".into())));
         let outcomes = vec![failed(), Some(Ok(None)), failed(), failed(), failed()];
         assert_eq!(decide(&outcomes), Some(Ok(None)));
+    }
+
+    fn sample_query() -> Query {
+        Query {
+            title: "Small Hours".into(),
+            artist: "Example Artist".into(),
+            album: None,
+            duration_secs: 10,
+        }
+    }
+
+    fn sample_track(lyricsfile: &str, synced: &str, plain: &str) -> LrclibTrack {
+        LrclibTrack {
+            track_name: Some("Small Hours".into()),
+            artist_name: Some("Example Artist".into()),
+            duration: Some(10.0),
+            instrumental: Some(false),
+            plain_lyrics: Some(plain.into()),
+            synced_lyrics: Some(synced.into()),
+            lyricsfile: Some(lyricsfile.into()),
+        }
+    }
+
+    #[test]
+    fn lyricsfile_word_times_beat_the_line_lrc() {
+        let yaml = r#"
+version: '1.0'
+metadata:
+  title: Small Hours
+  artist: Example Artist
+  instrumental: false
+lines:
+- text: Stay until the morning
+  start_ms: 4200
+  end_ms: 6800
+  words:
+  - text: 'Stay '
+    start_ms: 4200
+    end_ms: 4800
+  - text: 'until '
+    start_ms: 4800
+    end_ms: 5400
+  - text: 'the '
+    start_ms: 5400
+    end_ms: 5750
+  - text: morning
+    start_ms: 5750
+    end_ms: 6800
+"#;
+        let ((tier, _), ttml) = lrclib_candidate(
+            sample_track(
+                yaml,
+                "[00:04.20] Stay until the morning",
+                "Stay until the morning",
+            ),
+            &sample_query(),
+        )
+        .expect("candidate");
+        assert_eq!(tier, Tier::Word);
+        let parsed = lyrics::parse(&ttml, 10_000).expect("parsed");
+        assert_eq!(parsed.sync, SyncType::Rich);
+        assert_eq!(parsed.lines[0].words, "Stay until the morning");
+        assert_eq!(parsed.lines[0].parts.len(), 4);
+        assert_eq!(parsed.lines[0].parts[1].start_ms, 4800);
+        assert_eq!(parsed.lines[0].parts[1].duration_ms, 600);
+    }
+
+    #[test]
+    fn lyricsfile_line_and_plain_keep_their_sync() {
+        let line = r#"
+version: '1.0'
+metadata:
+  title: Small Hours
+  artist: Example Artist
+lines:
+- text: Waiting for the signal
+  start_ms: 1240
+  end_ms: 1575
+- text: Watching all the lights change
+  start_ms: 1580
+  end_ms: 2010
+plain: |
+  [Verse]
+  Waiting for the signal
+  Watching all the lights change
+"#;
+        let ((tier, _), ttml) = lrclib_candidate(
+            sample_track(line, "[00:01.24] Waiting for the signal", "unused"),
+            &sample_query(),
+        )
+        .expect("line");
+        assert_eq!(tier, Tier::Line);
+        let parsed = lyrics::parse(&ttml, 10_000).expect("parsed");
+        assert_eq!(parsed.lines.len(), 2);
+        assert_eq!(parsed.lines[0].words, "Waiting for the signal");
+        assert!(parsed.lines.iter().all(|line| !line.words.starts_with('[')));
+
+        let plain = r#"
+version: '1.0'
+metadata:
+  title: Small Hours
+  artist: Example Artist
+lines: []
+plain: |-
+  [Verse]
+  Morning light
+  A new day
+"#;
+        let ((tier, _), ttml) =
+            lrclib_candidate(sample_track(plain, "", "not the file"), &sample_query())
+                .expect("plain");
+        assert_eq!(tier, Tier::Plain);
+        let parsed = lyrics::parse(&ttml, 10_000).expect("parsed");
+        let words: Vec<&str> = parsed.lines.iter().map(|line| line.words.as_str()).collect();
+        assert_eq!(words, ["Morning light", "A new day"]);
+    }
+
+    #[test]
+    fn a_plain_lyricsfile_does_not_hide_line_sync() {
+        let yaml = r#"
+version: '1.0'
+metadata:
+  title: Small Hours
+  artist: Example Artist
+plain: |
+  Hello world
+"#;
+        let ((tier, _), _) = lrclib_candidate(
+            sample_track(yaml, "[00:01.00] Hello world\n[00:02.00] Second", "Hello world"),
+            &sample_query(),
+        )
+        .expect("line kept");
+        assert_eq!(tier, Tier::Line);
+    }
+
+    #[test]
+    fn a_broken_lyricsfile_falls_back_to_synced_lyrics() {
+        let ((tier, _), ttml) = lrclib_candidate(
+            sample_track(
+                "version: '9.9'\nmetadata:\n  title: Small Hours\n",
+                "[00:01.00] Hello world\n[00:02.00] Second line",
+                "Hello world",
+            ),
+            &sample_query(),
+        )
+        .expect("fallback");
+        assert_eq!(tier, Tier::Line);
+        let parsed = lyrics::parse(&ttml, 10_000).expect("parsed");
+        assert_eq!(parsed.lines[0].words, "Hello world");
+    }
+
+    #[test]
+    fn a_lyricsfile_marked_instrumental_is_not_sung() {
+        let yaml = r#"
+version: '1.0'
+metadata:
+  title: Small Hours
+  artist: Example Artist
+  instrumental: true
+"#;
+        let error = lrclib_candidate(
+            sample_track(yaml, "[00:01.00] Hello", "Hello"),
+            &sample_query(),
+        )
+        .expect_err("instrumental");
+        assert_eq!(error, "instrumental");
     }
 }

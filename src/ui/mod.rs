@@ -13,6 +13,7 @@ pub mod import;
 pub mod item_drag;
 pub mod lyric_motion;
 pub mod lyrics;
+pub mod lyricsfile;
 pub mod lyrics_sources;
 pub mod lyrics_store;
 pub mod main_window;
