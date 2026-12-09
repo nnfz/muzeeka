@@ -1,0 +1,16 @@
+[package]
+name = "gpui-devtools"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Developer tools for inspecting and debugging GPUI applications"
+license = "MIT"
+repository = "https://github.com/joris-gallot/gpui-devtools"
+publish = false
+
+# Vendored from joris-gallot/gpui-devtools 0.7 and pointed at Muzeeka's gpui-ce.
+# crates.io builds against gpui-pre 0.3, which is a different GPUI crate.
+# The Performance tab is left off: gpui-ce's profiler journal types do not match 0.7.
+
+[dependencies]
+gpui = { package = "gpui-ce", path = "../../gpui-ce/crates/gpui", features = ["inspector"] }

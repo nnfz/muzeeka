@@ -11,6 +11,9 @@ fn main() {
         let use_ui_font = load_ui_font(cx);
         ui::bind_keys(cx);
         ui::MainWindow::open(use_ui_font, cx);
+        // After the window and keymap exist. GPUI keeps only the last inspector renderer.
+        #[cfg(feature = "devtools")]
+        gpui_devtools::init(cx);
     });
 }
 

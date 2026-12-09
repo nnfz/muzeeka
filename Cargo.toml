@@ -7,6 +7,7 @@ description = "Music player"
 
 [dependencies]
 gpui = { package = "gpui-ce", path = "gpui-ce/crates/gpui", features = ["profiler"] }
+gpui-devtools = { path = "third_party/gpui-devtools", optional = true }
 gpui_platform = { package = "gpui_ce_platform", path = "gpui-ce/crates/gpui_platform" }
 anyhow = "1"
 parking_lot = "0.12"
@@ -84,3 +85,4 @@ codegen-units = 1
 
 [features]
 profiler = ["gpui/profiler"]
+devtools = ["dep:gpui-devtools"]
