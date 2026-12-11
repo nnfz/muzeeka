@@ -22,6 +22,9 @@ impl MainWindow {
         let plugin_pages = session.plugin_pages.clone();
         let density = session.playlist_density;
         let bars_id = session.bars_playlist().map(str::to_owned);
+        let audio_on = session.playing;
+        let all_source = session.playing_source(&LibraryView::All);
+        let liked_source = session.playing_source(&LibraryView::Liked);
 
         let mut sidebar = div()
             .relative()
@@ -30,7 +33,7 @@ impl MainWindow {
             .w(px(220.))
             .h_full()
             .mr(px(8.))
-            .rounded_md()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .child(self.sidebar_drop_canvas(cx))
             .child(div().absolute().inset_0().rounded_md().with_spring(
@@ -45,9 +48,11 @@ impl MainWindow {
                 "All tracks",
                 &count_label(all_count),
                 matches!(view, LibraryView::All),
-                false,
+                all_source,
+                audio_on && all_source,
+                all_count > 0,
+                LibraryView::All,
                 cx,
-                |this, window, cx| this.select_view(LibraryView::All, window, cx),
             ))
             .child(self.virtual_row(
                 "view-liked",
@@ -55,9 +60,11 @@ impl MainWindow {
                 "Liked",
                 &count_label(liked_count),
                 matches!(view, LibraryView::Liked),
-                false,
+                liked_source,
+                audio_on && liked_source,
+                liked_count > 0,
+                LibraryView::Liked,
                 cx,
-                |this, window, cx| this.select_view(LibraryView::Liked, window, cx),
             ));
 
         for page in plugin_pages {
@@ -131,17 +138,20 @@ impl MainWindow {
         name: &'static str,
         count: &str,
         active: bool,
-        playing: bool,
+        source_playing: bool,
+        show_bars: bool,
+        can_play: bool,
+        source: LibraryView,
         cx: &mut Context<Self>,
-        action: impl Fn(&mut MainWindow, &mut gpui::Window, &mut Context<Self>) + 'static,
     ) -> AnyElement {
-        let name_color = if playing {
+        let name_color = if source_playing {
             theme::accent()
         } else {
             theme::text()
         };
         let hover_id = SharedString::from(id);
         let hovered = self.hovered_ui.as_ref() == Some(&hover_id);
+        let open = source.clone();
         div()
             .id(id)
             .flex()
@@ -165,11 +175,20 @@ impl MainWindow {
                 MouseButton::Left,
                 cx.listener(move |this, _: &gpui::MouseUpEvent, window, cx| {
                     if this.armed(id) {
-                        action(this, window, cx);
+                        this.select_view(open.clone(), window, cx);
                     }
                 }),
             )
-            .child(self.icon_mark(glyph, playing, 28.))
+            .child(self.virtual_mark(
+                id,
+                glyph,
+                source_playing,
+                show_bars,
+                can_play,
+                28.,
+                source,
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -315,6 +334,179 @@ impl MainWindow {
             .into_any_element()
     }
 
+    /// Level bars shared by playlist covers and nano rows. `paused` matches
+    /// [`crate::ui::track_list::pause_mark`]: 0 is live, 1 is hidden. A settled
+    /// hidden meter returns nothing, so it does not keep the 30 Hz repaint running.
+    fn meter_face(key: &str, paused: f32, reduce_motion: bool) -> Option<AnyElement> {
+        let mark = crate::ui::track_list::pause_mark(paused);
+        if mark.bars_opacity <= 0.02 {
+            return None;
+        }
+        let bars = if mark.live {
+            crate::ui::track_list::eq_bars(
+                SharedString::from(format!("playlist-eq-{key}")),
+                reduce_motion,
+            )
+        } else {
+            crate::ui::track_list::collapsing_bars(mark.span)
+        };
+        Some(
+            div()
+                .when(mark.bars_opacity < 0.999, |face| {
+                    face.opacity(mark.bars_opacity)
+                })
+                .child(bars)
+                .into_any_element(),
+        )
+    }
+
+    /// Bars on a playlist cover. The layer stays mounted so the spring can grow
+    /// them in, the same way a track row does, and the black wash fades with it.
+    fn cover_meter(&self, key: SharedString, show: bool, cx: &mut Context<Self>) -> AnyElement {
+        let reduce_motion = cx.reduce_motion();
+        let spring_id = SharedString::from(format!("playlist-bars-{key}"));
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(4.))
+            .with_spring(
+                spring_id,
+                Self::smooth_spring(!show),
+                move |layer, phase| {
+                    let t = phase.0.clamp(0.0, 1.0);
+                    let dim = (1.0 - t).clamp(0.0, 1.0);
+                    let bars = Self::meter_face(&key, t, reduce_motion);
+                    if dim <= 0.02 && bars.is_none() {
+                        return layer;
+                    }
+                    layer
+                        .when(dim > 0.02, |layer| {
+                            layer.bg(gpui::rgba(0x00000088).opacity(dim))
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when_some(bars, |layer, bars| layer.child(bars))
+                },
+            )
+            .into_any_element()
+    }
+
+    /// Trailing bars on a nano playlist row. Width eases so the name does not jump.
+    fn edge_meter(&self, key: SharedString, show: bool, cx: &mut Context<Self>) -> AnyElement {
+        let reduce_motion = cx.reduce_motion();
+        let spring_id = SharedString::from(format!("playlist-edge-bars-{key}"));
+        div()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .with_spring(spring_id, Self::smooth_spring(!show), move |slot, phase| {
+                let t = phase.0.clamp(0.0, 1.0);
+                let open = (1.0 - t).clamp(0.0, 1.0);
+                // 13px is three 3px bars and two 2px gaps; 8px is the old inset.
+                slot.w(px(13. * open))
+                    .ml(px(8. * open))
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(Self::meter_face(&key, t, reduce_motion), |slot, bars| {
+                        slot.child(bars)
+                    })
+            })
+            .into_any_element()
+    }
+
+    /// Icon tile for All tracks and Liked. Hover shows the same play button as a
+    /// playlist cover; while that queue is audible the equalizer sits on the tile.
+    fn virtual_mark(
+        &self,
+        id: &'static str,
+        glyph: &'static [u8],
+        source_playing: bool,
+        bars: bool,
+        can_play: bool,
+        size: f32,
+        source: LibraryView,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_id = SharedString::from(format!("playlist-cover-{id}"));
+        let hovered = can_play
+            && self.item_drag.is_none()
+            && !self.sidebar_drop_lit()
+            && self.hovered_cover.as_ref() == Some(&hover_id);
+        let play_id = SharedString::from(format!("playlist-play-{id}"));
+        let play_size = size * 0.42;
+        let fade_id = SharedString::from(format!("playlist-cover-fade-{id}"));
+        div()
+            .id(hover_id.clone())
+            .relative()
+            .size(px(size))
+            .flex_shrink_0()
+            .on_hover(Self::hover_cover_listener(hover_id, cx))
+            .child(self.icon_mark(glyph, source_playing, size))
+            .child(self.cover_meter(SharedString::from(id), bars && !hovered, cx))
+            .child({
+                let play_id = play_id.clone();
+                div()
+                    .id(play_id.clone())
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(hovered, |overlay| {
+                        let play_id = play_id.clone();
+                        overlay
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener({
+                                    let play_id = play_id.clone();
+                                    move |this, _: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.arm(play_id.clone(), false);
+                                    }
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.armed(&play_id) {
+                                        return;
+                                    }
+                                    this.session.update(cx, |session, cx| {
+                                        session.play_view(&source);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                    })
+                    .with_spring(
+                        fade_id,
+                        Self::smooth_spring(hovered),
+                        move |overlay, phase| {
+                            let t = phase.0.clamp(0.0, 1.0);
+                            overlay.bg(gpui::rgba(0x000000b0).opacity(t)).child(
+                                div()
+                                    .size(px(play_size))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_scaled(
+                                        icons::PLAY,
+                                        theme::white().opacity(t),
+                                        px(play_size),
+                                        0.92 + 0.08 * t,
+                                    )),
+                            )
+                        },
+                    )
+            })
+            .into_any_element()
+    }
+
     fn playlist_mark(
         &self,
         id: String,
@@ -329,7 +521,6 @@ impl MainWindow {
             && self.item_drag.is_none()
             && !self.sidebar_drop_lit()
             && self.hovered_cover.as_ref() == Some(&hover_id);
-        let bars_key = SharedString::from(format!("playlist-eq-{id}"));
         let play_id = SharedString::from(format!("playlist-play-{id}"));
         let play_size = size * 0.42;
         let fade_id = SharedString::from(format!("playlist-cover-fade-{id}"));
@@ -340,6 +531,7 @@ impl MainWindow {
             .flex_shrink_0()
             .on_hover(Self::hover_cover_listener(hover_id, cx))
             .child(cover_art(cover.as_deref(), size))
+            .child(self.cover_meter(SharedString::from(id.as_str()), bars && !hovered, cx))
             .child({
                 let play_id = play_id.clone();
                 let playlist_id = id.clone();
@@ -400,19 +592,6 @@ impl MainWindow {
                             )
                         },
                     )
-            })
-            .when(bars && !hovered, |mark| {
-                mark.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::rgba(0x00000088))
-                        .child(crate::ui::track_list::eq_bars(bars_key, cx.reduce_motion())),
-                )
             })
             .into_any_element()
     }
@@ -1018,18 +1197,9 @@ impl MainWindow {
                 (density != PlaylistDensity::Nano).then(|| count_label(count)),
                 density == PlaylistDensity::Compact,
             ))
-            .when(
-                show_bars && !editing && density == PlaylistDensity::Nano,
-                |row| {
-                    let bars_key = SharedString::from(format!("playlist-eq-{}", playlist.id));
-                    row.child(
-                        div()
-                            .ml(px(8.))
-                            .flex_shrink_0()
-                            .child(crate::ui::track_list::eq_bars(bars_key, cx.reduce_motion())),
-                    )
-                },
-            )
+            .when(density == PlaylistDensity::Nano && !editing, |row| {
+                row.child(self.edge_meter(SharedString::from(playlist.id.as_str()), show_bars, cx))
+            })
             .when(selected, |row| {
                 row.child(crate::ui::track_list::selection_ring())
             })

@@ -3,14 +3,13 @@ use gpui::{
     IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, Styled,
 };
 
-use crate::ui::components::{playlist_text, track_title_cell};
+use crate::ui::components::{playlist_text, track_title_cell, LikeButton};
 use crate::ui::cover::cover_art;
 use crate::ui::main_window::MainWindow;
 use crate::ui::session::{
     self, PageAlign, PageAxis, PageBlock, PageFill, PageFrame, PageJustify, PageScroll, PluginPage,
 };
 use crate::ui::theme;
-use crate::ui::track_list::like_face;
 
 impl MainWindow {
     pub(crate) fn plugin_page_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -161,13 +160,12 @@ impl MainWindow {
         let element_id = SharedString::from(format!("page-like-{page_id}-{control_id}"));
         let page = page_id.to_string();
         let control = control_id.to_string();
-        let handlers = self.like_handlers_with(element_id, false, cx, move |this, cx| {
+        LikeButton::new(element_id, liked).show(self, cx, move |this, cx| {
             this.session.update(cx, |session, cx| {
                 session.plugin_page_toggle(&page, &control);
                 cx.notify();
             });
-        });
-        like_face(handlers, liked, 22., 14., theme::text_muted(), false)
+        })
     }
 
     /// A library-style track row. A click sends `click`; the heart sends `toggle`.
@@ -198,13 +196,14 @@ impl MainWindow {
             let like_id = SharedString::from(format!("page-track-like-{page_id}-{control_id}"));
             let page = page_id.to_string();
             let control = control_id.to_string();
-            let handlers = self.like_handlers_with(like_id, true, cx, move |this, cx| {
-                this.session.update(cx, |session, cx| {
-                    session.plugin_page_toggle(&page, &control);
-                    cx.notify();
-                });
-            });
-            like_face(handlers, liked, 22., 14., theme::text_muted(), true)
+            LikeButton::new(like_id, liked)
+                .stop_row_click(true)
+                .show(self, cx, move |this, cx| {
+                    this.session.update(cx, |session, cx| {
+                        session.plugin_page_toggle(&page, &control);
+                        cx.notify();
+                    });
+                })
         });
         let page = page_id.to_string();
         let control = control_id.to_string();

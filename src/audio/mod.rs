@@ -1,7 +1,7 @@
 pub mod bass;
 pub mod biquad;
 pub mod bpm;
-mod cover_search;
+pub mod cover_search;
 mod cover_url_cache;
 pub mod cover_write;
 pub mod cue;

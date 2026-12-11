@@ -1,7 +1,12 @@
-//! Shared, stateless building blocks of the library UI.
+//! Shared building blocks of the library UI.
 //!
 //! The main window and plugin pages both draw tracks, likes and playlists.
-//! Anything here takes plain values, so it works the same wherever it is used.
+//! [`LikeButton`] is the heart. The functions here take plain values, so they
+//! work the same wherever they are used.
+
+mod like_button;
+
+pub(crate) use like_button::LikeButton;
 
 use gpui::{div, prelude::*, px, AnyElement, FontWeight, IntoElement, ParentElement, Styled};
 

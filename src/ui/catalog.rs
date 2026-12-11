@@ -9,12 +9,51 @@ use crate::ui::session::{LibraryView, Playlist, RepeatMode, Track, TrackId};
 
 const LYRICS_HIT_SUFFIX: &str = ".match-v1.ttml";
 
+/// Artist separators are shown as "A, B" instead of "A/B".
+pub(crate) fn normalize_artists(artist: &str) -> String {
+    if !artist.contains('/') {
+        return artist.to_string();
+    }
+    const KEEP: &[&str] = &["ac/dc"];
+    let lower = artist.to_lowercase();
+    let mut protected = vec![false; artist.len()];
+    for name in KEEP {
+        for (start, _) in lower.match_indices(name) {
+            if lower.len() == artist.len() {
+                for flag in &mut protected[start..start + name.len()] {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    let mut out = String::with_capacity(artist.len() + 4);
+    for (index, ch) in artist.char_indices() {
+        if ch == '/' && !protected[index] {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+            out.push_str(", ");
+        } else if ch == ' ' && out.ends_with(", ") && artist[..index].ends_with('/') {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub fn app_data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("com.nnfz.muzeeka")
+    // Portable profile: `profile` folder in the program root.
+    // Debug builds use the project root, release builds the exe directory.
+    let root = if cfg!(debug_assertions) {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    root.join("profile")
 }
 
 pub struct LoadedLibrary {
@@ -337,7 +376,7 @@ fn ensure_playback_columns(db: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn load_roots(db: &Connection) -> Result<HashMap<i64, String>, String> {
+pub(crate) fn load_roots(db: &Connection) -> Result<HashMap<i64, String>, String> {
     let mut statement = db
         .prepare("SELECT id, path FROM library_roots")
         .map_err(|error| error.to_string())?;
@@ -356,9 +395,11 @@ fn load_tracks(
     covers: &HashMap<String, PathBuf>,
     lyrics: &HashSet<String>,
 ) -> Result<Vec<Track>, String> {
+    let plays = load_play_counts(db);
     let mut statement = db
         .prepare(
-            "SELECT id, root_id, rel_path, title, artist, album, duration_secs, cover_id
+            "SELECT id, root_id, rel_path, title, artist, album, duration_secs, cover_id,
+                    year, track_number, genre
                FROM tracks
               ORDER BY library_position, id",
         )
@@ -374,6 +415,9 @@ fn load_tracks(
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<f64>>(6)?,
                 row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })
         .map_err(|error| error.to_string())?;
@@ -393,12 +437,23 @@ fn load_tracks(
 
     let mut tracks = Vec::new();
     for row in rows {
-        let (id, root_id, rel_path, title, artist, album, duration, cover_id) =
-            row.map_err(|error| error.to_string())?;
+        let (
+            id,
+            root_id,
+            rel_path,
+            title,
+            artist,
+            album,
+            duration,
+            cover_id,
+            year,
+            track_number,
+            genre,
+        ) = row.map_err(|error| error.to_string())?;
         let Ok(id) = u32::try_from(id) else {
             continue;
         };
-        let artist = artist.unwrap_or_default();
+        let artist = normalize_artists(&artist.unwrap_or_default());
         let album = album.unwrap_or_default();
         let duration = duration.unwrap_or(0.0).max(0.0);
         let title = display_title(title, &rel_path);
@@ -407,6 +462,11 @@ fn load_tracks(
             .map(|id| id.trim().to_ascii_lowercase())
             .and_then(|id| covers.get(&id).cloned());
         let lyrics_path = lyrics_file(&lyrics, &title, &artist, &album, duration);
+        let path = resolve_path(roots, root_id, &rel_path);
+        let plays = plays
+            .get(&crate::ui::paths::path_key(&path))
+            .copied()
+            .unwrap_or(0);
         tracks.push(Track {
             id: TrackId(id),
             title,
@@ -414,12 +474,40 @@ fn load_tracks(
             album,
             duration,
             liked: liked.contains(&(id as i64)),
-            path: resolve_path(roots, root_id, &rel_path),
+            path,
             cover,
             lyrics: lyrics_path,
+            year: counted_u32(year),
+            genre: genre.unwrap_or_default(),
+            track_number: counted_u32(track_number),
+            plays,
         });
     }
     Ok(tracks)
+}
+
+fn counted_u32(value: Option<i64>) -> Option<u32> {
+    value
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+fn load_play_counts(db: &Connection) -> HashMap<String, u32> {
+    let mut counts = HashMap::new();
+    let Ok(mut statement) = db.prepare("SELECT path_key, play_count FROM playback_stats") else {
+        return counts;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    }) else {
+        return counts;
+    };
+    for row in rows.flatten() {
+        if row.1 > 0 {
+            counts.insert(row.0, row.1 as u32);
+        }
+    }
+    counts
 }
 
 pub(crate) fn load_liked_order(db: &Connection) -> Result<Vec<TrackId>, String> {
@@ -719,7 +807,11 @@ fn display_title(title: Option<String>, rel_path: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
-fn resolve_path(roots: &HashMap<i64, String>, root_id: Option<i64>, rel_path: &str) -> String {
+pub(crate) fn resolve_path(
+    roots: &HashMap<i64, String>,
+    root_id: Option<i64>,
+    rel_path: &str,
+) -> String {
     if let Some(id) = root_id {
         if let Some(root) = roots.get(&id) {
             return join_root(root, rel_path);
@@ -1307,6 +1399,10 @@ mod tests {
             path: path.into(),
             cover: None,
             lyrics: None,
+            year: None,
+            genre: String::new(),
+            track_number: None,
+            plays: 0,
         }
     }
 

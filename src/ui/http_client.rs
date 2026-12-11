@@ -34,6 +34,10 @@ fn fetch(url: &str, follow_redirects: bool) -> anyhow::Result<HttpResponse> {
     let mut response = agent.get(url).call()?;
     let code = response.status().as_u16();
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = response.body_mut().with_config().limit(MAX_BODY).read_to_vec()?;
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_vec()?;
     Ok(HttpResponse { status, body })
 }

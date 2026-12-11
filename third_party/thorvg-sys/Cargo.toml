@@ -1,0 +1,11 @@
+[package]
+name = "thorvg-sys"
+version = "0.3.2+thorvg-1.1.0"
+edition = "2021"
+links = "thorvg"
+publish = false
+description = "ThorVG software renderer for Muzeeka Lottie. Handwritten bindings, no libclang."
+license = "MIT"
+
+[build-dependencies]
+cc = "1"

@@ -620,7 +620,7 @@ impl MainWindow {
             )
             .relative()
             .size(px(32.))
-            .rounded_md()
+            .rounded_lg()
             .cursor_pointer()
             .when(open, |button| button.bg(theme::hover()))
             .hover_style(|style| style.bg(theme::hover()))
@@ -1972,6 +1972,10 @@ mod tests {
             path: path.into(),
             cover: None,
             lyrics: None,
+            year: None,
+            genre: String::new(),
+            track_number: None,
+            plays: 0,
         }
     }
 

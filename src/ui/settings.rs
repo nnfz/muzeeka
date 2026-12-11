@@ -1,4 +1,5 @@
 mod audio;
+mod dev_page;
 mod plugins_page;
 
 use std::time::Duration;
@@ -32,6 +33,7 @@ pub struct SettingsWindow {
     download_menu: bool,
     download_error: Option<String>,
     plugins: plugins_page::PluginUi,
+    dev: dev_page::DevUi,
     _meter: Task<()>,
 }
 
@@ -60,6 +62,7 @@ impl SettingsWindow {
             download_menu: false,
             download_error: None,
             plugins: plugins_page::PluginUi::new(),
+            dev: dev_page::DevUi::new(),
             _meter: cx.spawn(async move |this, cx| loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
@@ -68,7 +71,8 @@ impl SettingsWindow {
                     .update(cx, |view, cx| {
                         let meters = view.poll_meters(cx);
                         let plugins = view.refresh_plugins(cx);
-                        if meters || plugins {
+                        let dev = view.dev.running();
+                        if meters || plugins || dev {
                             cx.notify();
                         }
                     })
@@ -294,6 +298,7 @@ impl SettingsWindow {
                 SettingsSection::Downloads => self.downloads(cx).into_any_element(),
                 SettingsSection::Plugins => self.plugins_section(cx),
                 SettingsSection::Audio => self.audio_section(cx),
+                SettingsSection::Dev => self.dev_section(cx),
                 SettingsSection::About => {
                     static_section("About", "Muzeeka native", "Version", "0.1.0").into_any_element()
                 }

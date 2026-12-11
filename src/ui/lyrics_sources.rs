@@ -20,17 +20,12 @@ const LYRICS_PLUS_HOSTS: [&str; 3] = [
     "https://lyricsplus.binimum.org",
     "https://lyricsplus.prjktla.workers.dev",
 ];
-const LYRICS_PLUS_SOURCES: [&str; 5] = [
-    "apple",
-    "lyricsplus",
-    "musixmatch-word",
-    "qq",
-    "musixmatch",
-];
+const LYRICS_PLUS_SOURCES: [&str; 5] =
+    ["apple", "lyricsplus", "musixmatch-word", "qq", "musixmatch"];
 const LRCLIB_GET: &str = "https://lrclib.net/api/get";
 const LRCLIB_SEARCH: &str = "https://lrclib.net/api/search";
 
-const DURATION_SLACK_SECS: u32 = 3;
+const DURATION_SLACK_SECS: u32 = 10;
 const TIMEOUT_SECS: u64 = 15;
 const ZARZ_TIMEOUT_SECS: u64 = 25;
 const SOURCE_COUNT: usize = 5;
@@ -262,9 +257,7 @@ fn decide(outcomes: &[Option<Outcome>]) -> Option<Result<Option<String>, String>
         // Word sync is the best tier any source can return, so the rest of
         // the searches do not hold the answer. Line and plain still wait:
         // a slower source may come back with words.
-        Some(((tier, _), text)) if !pending || tier == Tier::Word => {
-            Some(Ok(Some(text.clone())))
-        }
+        Some(((tier, _), text)) if !pending || tier == Tier::Word => Some(Ok(Some(text.clone()))),
         Some(_) => None,
         None if pending => None,
         None => {
@@ -342,7 +335,7 @@ fn accept_source(name: &str, ttml: Option<String>, duration_secs: u32) -> Outcom
                 ttml.len(),
                 lyric_sample(&ttml)
             ));
-            Ok(Some((tier, ttml)))
+            Ok(Some((tier, with_credit(ttml, name, &[]))))
         }
         None => {
             log_line(format!(
@@ -351,6 +344,59 @@ fn accept_source(name: &str, ttml: Option<String>, duration_secs: u32) -> Outcom
             ));
             Ok(None)
         }
+    }
+}
+
+/// Writes the source of a text, and any songwriters, into the TTML so the
+/// player can show where it came from. Both live right under the root element.
+fn with_credit(ttml: String, source: &str, writers: &[String]) -> String {
+    let label = match source {
+        "paxsenix" | "zarz" => "Apple Music",
+        "lrc.red" => "lrc.red",
+        "lyrics+" => "LyricsPlus",
+        "lrclib" => "LRCLIB",
+        other => other,
+    };
+    let mut extra = String::new();
+    if !ttml.contains("<muzeeka-source") {
+        extra.push_str(&format!(
+            "<muzeeka-source>{}</muzeeka-source>",
+            xml_escape(label)
+        ));
+    }
+    for writer in writers {
+        extra.push_str(&format!("<songwriter>{}</songwriter>", xml_escape(writer)));
+    }
+    let Some(start) = ttml.find("<tt") else {
+        return ttml;
+    };
+    let Some(open) = ttml[start..].find('>').map(|at| start + at) else {
+        return ttml;
+    };
+    if extra.is_empty() || ttml[..open].ends_with('/') {
+        return ttml;
+    }
+    let mut out = String::with_capacity(ttml.len() + extra.len());
+    out.push_str(&ttml[..=open]);
+    out.push_str(&extra);
+    out.push_str(&ttml[open + 1..]);
+    out
+}
+
+fn credit_names(value: &Option<serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::String(text)) => text
+            .split([',', ';'])
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -635,6 +681,8 @@ struct AppleLyrics {
     kind: Option<String>,
     content: Option<Vec<AppleLine>>,
     plain: Option<String>,
+    #[serde(default, alias = "songWriters", alias = "writers")]
+    songwriters: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -749,6 +797,12 @@ fn apple_words(syllables: &[AppleSyllable]) -> Vec<Word> {
 }
 
 fn apple_to_ttml(body: AppleLyrics) -> Option<String> {
+    let writers = credit_names(&body.songwriters);
+    let ttml = apple_lines_to_ttml(body)?;
+    Some(with_credit(ttml, "Apple Music", &writers))
+}
+
+fn apple_lines_to_ttml(body: AppleLyrics) -> Option<String> {
     let kind = body.kind.unwrap_or_default().to_ascii_lowercase();
     let content = body.content.unwrap_or_default();
     if kind == "unsynced" || content.is_empty() {
@@ -944,11 +998,7 @@ struct PlusElement {
 }
 
 fn lyrics_plus(query: &Query) -> Result<Option<String>, String> {
-    let mut params = format!(
-        "title={}&artist={}",
-        enc(&query.title),
-        enc(&query.artist),
-    );
+    let mut params = format!("title={}&artist={}", enc(&query.title), enc(&query.artist),);
     if let Some(album) = query
         .album
         .as_deref()
@@ -982,7 +1032,8 @@ fn lyrics_plus(query: &Query) -> Result<Option<String>, String> {
     while let Ok((index, outcome)) = rx.recv() {
         log_line(format!(
             "lyrics+ {} finished {}",
-            LYRICS_PLUS_SOURCES[index], outcome_detail(&outcome)
+            LYRICS_PLUS_SOURCES[index],
+            outcome_detail(&outcome)
         ));
         outcomes[index] = Some(outcome);
         if let Some(answer) = decide(&outcomes) {
@@ -1087,9 +1138,48 @@ struct LrclibTrack {
     lyricsfile: Option<String>,
 }
 
+/// Titles in the library carry decoration LRCLIB does not index: bracketed tags,
+/// "feat." credits, " - Remix" suffixes, a second artist after "&". Returns the
+/// query as given, then a plain title with the first artist.
+fn search_variants(query: &Query) -> Vec<(String, String)> {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for ch in query.title.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(ch),
+            _ => {}
+        }
+    }
+    let mut plain = plain.as_str();
+    for cut in [" - ", " & ", " feat", " ft.", " x "] {
+        if let Some(at) = plain.to_ascii_lowercase().find(cut) {
+            plain = &plain[..at];
+        }
+    }
+    let artist = query
+        .artist
+        .split([',', '&', ';'])
+        .next()
+        .unwrap_or(&query.artist)
+        .trim();
+    let mut out = vec![(
+        query.title.trim().to_string(),
+        query.artist.trim().to_string(),
+    )];
+    let plain = plain.trim();
+    if !plain.is_empty() && !artist.is_empty() {
+        let variant = (plain.to_string(), artist.to_string());
+        if !out.contains(&variant) {
+            out.push(variant);
+        }
+    }
+    out
+}
+
 fn lrclib(query: &Query) -> Result<Option<String>, String> {
-    let title = enc(&query.title);
-    let artist = enc(&query.artist);
+    let variants = search_variants(query);
     let mut best: Option<((Tier, u32), String)> = None;
     fn consider(best: &mut Option<((Tier, u32), String)>, track: LrclibTrack, query: &Query) {
         let name = track.track_name.clone().unwrap_or_default();
@@ -1125,38 +1215,42 @@ fn lrclib(query: &Query) -> Result<Option<String>, String> {
         query.album.as_deref().unwrap_or(""),
         query.duration_secs
     ));
-    if query.duration_secs > 0 {
-        let mut url = format!(
-            "{LRCLIB_GET}?track_name={title}&artist_name={artist}&duration={}",
-            query.duration_secs
-        );
-        if let Some(album) = query
-            .album
-            .as_deref()
-            .filter(|album| !album.trim().is_empty())
+    for (title_raw, artist_raw) in &variants {
+        let title = enc(title_raw);
+        let artist = enc(artist_raw);
+        if query.duration_secs > 0 {
+            let mut url = format!(
+                "{LRCLIB_GET}?track_name={title}&artist_name={artist}&duration={}",
+                query.duration_secs
+            );
+            if let Some(album) = query
+                .album
+                .as_deref()
+                .filter(|album| !album.trim().is_empty())
+            {
+                url.push_str(&format!("&album_name={}", enc(album)));
+            }
+            log_line("lrclib exact get");
+            match get_json::<LrclibTrack>(&url, TIMEOUT_SECS)? {
+                Some(track) => consider(&mut best, track, query),
+                None => log_line("lrclib exact get no result"),
+            }
+        } else {
+            log_line("lrclib skip exact get, duration unknown");
+        }
+        if best
+            .as_ref()
+            .is_some_and(|((tier, _), _)| *tier <= Tier::Line)
         {
-            url.push_str(&format!("&album_name={}", enc(album)));
-        }
-        log_line("lrclib exact get");
-        match get_json::<LrclibTrack>(&url, TIMEOUT_SECS)? {
-            Some(track) => consider(&mut best, track, query),
-            None => log_line("lrclib exact get no result"),
-        }
-    } else {
-        log_line("lrclib skip exact get, duration unknown");
-    }
-    if best
-        .as_ref()
-        .is_some_and(|((tier, _), _)| *tier <= Tier::Line)
-    {
-        log_line("lrclib skip search, already have line or word");
-    } else {
-        let url = format!("{LRCLIB_SEARCH}?track_name={title}&artist_name={artist}");
-        log_line("lrclib search");
-        let tracks = get_json::<Vec<LrclibTrack>>(&url, TIMEOUT_SECS)?.unwrap_or_default();
-        log_line(format!("lrclib search {} tracks", tracks.len()));
-        for track in tracks {
-            consider(&mut best, track, query);
+            log_line("lrclib skip search, already have line or word");
+        } else {
+            let url = format!("{LRCLIB_SEARCH}?track_name={title}&artist_name={artist}");
+            log_line("lrclib search");
+            let tracks = get_json::<Vec<LrclibTrack>>(&url, TIMEOUT_SECS)?.unwrap_or_default();
+            log_line(format!("lrclib search {} tracks", tracks.len()));
+            for track in tracks {
+                consider(&mut best, track, query);
+            }
         }
     }
     match &best {
@@ -1706,7 +1800,11 @@ plain: |-
                 .expect("plain");
         assert_eq!(tier, Tier::Plain);
         let parsed = lyrics::parse(&ttml, 10_000).expect("parsed");
-        let words: Vec<&str> = parsed.lines.iter().map(|line| line.words.as_str()).collect();
+        let words: Vec<&str> = parsed
+            .lines
+            .iter()
+            .map(|line| line.words.as_str())
+            .collect();
         assert_eq!(words, ["Morning light", "A new day"]);
     }
 
@@ -1721,7 +1819,11 @@ plain: |
   Hello world
 "#;
         let ((tier, _), _) = lrclib_candidate(
-            sample_track(yaml, "[00:01.00] Hello world\n[00:02.00] Second", "Hello world"),
+            sample_track(
+                yaml,
+                "[00:01.00] Hello world\n[00:02.00] Second",
+                "Hello world",
+            ),
             &sample_query(),
         )
         .expect("line kept");

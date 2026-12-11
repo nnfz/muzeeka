@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::ui::catalog::{self, lyrics_cache_key};
 pub(crate) use crate::ui::lyrics_sources::lrc_to_ttml;
 
-const HIT_SUFFIX: &str = ".match-v1.ttml";
+const HIT_SUFFIX: &str = ".match-v3.ttml";
 
 fn lyrics_dir() -> PathBuf {
     let dir = catalog::app_data_dir().join("lyrics");
@@ -252,19 +252,105 @@ pub(crate) fn identity_matches(
     result_title: &str,
     result_artist: &str,
 ) -> bool {
-    let title = fold(title);
-    let artist = fold(artist);
-    let result_title = fold(result_title);
-    let result_artist = fold(result_artist);
-    if title.is_empty() || artist.is_empty() || result_title.is_empty() || result_artist.is_empty()
-    {
-        return false;
-    }
-    contains_either(&result_title, &title) && contains_either(&result_artist, &artist)
+    alike(result_title, title) && artists_alike(result_artist, artist)
 }
 
-fn contains_either(left: &str, right: &str) -> bool {
-    left == right || left.contains(right) || right.contains(left)
+const VARIATION_SELECTORS: [char; 2] = ['\u{fe0e}', '\u{fe0f}'];
+
+/// Two names that mean the same thing: equal once undecorated, or one inside the
+/// other when it makes up at least half of it. A short title never matches a long one.
+fn alike(left: &str, right: &str) -> bool {
+    let (left, right) = (undecorated(left), undecorated(right));
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let (short, long) = if left.len() <= right.len() {
+        (&left, &right)
+    } else {
+        (&right, &left)
+    };
+    long.contains(short.as_str()) && short.len() * 2 >= long.len()
+}
+
+/// Artist lists match when the whole names do, or when any one artist of each does.
+fn artists_alike(left: &str, right: &str) -> bool {
+    fn names(artists: &str) -> impl Iterator<Item = &str> {
+        artists
+            .split([',', '&', ';'])
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    }
+    alike(left, right) || names(left).any(|l| names(right).any(|r| alike(l, r)))
+}
+
+/// A title or name folded for comparison: lowercase letters and digits outside
+/// brackets and before any ` - ` suffix. A name wholly in brackets keeps its
+/// outermost text, and one with no letter or digit keeps its visible symbols.
+fn undecorated(text: &str) -> String {
+    let text = text.split(" - ").next().unwrap_or(text);
+    let mut depth = 0usize;
+    let nested: Vec<(usize, char)> = text
+        .chars()
+        .filter_map(|letter| match letter {
+            '(' | '[' => {
+                depth += 1;
+                None
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            _ => Some((depth, letter)),
+        })
+        .collect();
+    let shallowest = nested
+        .iter()
+        .filter(|(_, letter)| !letter.is_whitespace() && !VARIATION_SELECTORS.contains(letter))
+        .map(|&(depth, _)| depth)
+        .min()
+        .unwrap_or(0);
+    let bare: Vec<char> = nested
+        .into_iter()
+        .filter(|&(depth, _)| depth == shallowest)
+        .map(|(_, letter)| letter)
+        .collect();
+    let letters: String = bare
+        .iter()
+        .filter(|letter| letter.is_alphanumeric())
+        .flat_map(|letter| letter.to_lowercase())
+        .collect();
+    if !letters.is_empty() {
+        return letters;
+    }
+    bare.into_iter()
+        .filter(|symbol| !symbol.is_whitespace() && !VARIATION_SELECTORS.contains(symbol))
+        .collect()
+}
+
+#[cfg(test)]
+mod match_tests {
+    use super::*;
+
+    #[test]
+    fn decorations_and_punctuation_do_not_break_a_match() {
+        assert!(identity_matches(
+            "Don't Stop (Remastered)",
+            "Queen",
+            "Don’t Stop - 2011 Mix",
+            "Queen"
+        ));
+        assert!(identity_matches("Song", "A & B", "Song", "B"));
+        assert!(identity_matches("Song [feat. X]", "A", "Song", "A, C"));
+    }
+
+    #[test]
+    fn a_short_title_does_not_match_a_long_one() {
+        assert!(!identity_matches("Love", "A", "Love Me Do Tonight", "A"));
+        assert!(!identity_matches("Song", "A", "Song", "Z"));
+    }
 }
 
 pub(crate) fn fold(value: &str) -> String {

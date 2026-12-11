@@ -28,6 +28,10 @@ pub struct Track {
     pub path: String,
     pub cover: Option<PathBuf>,
     pub lyrics: Option<PathBuf>,
+    pub year: Option<u32>,
+    pub genre: String,
+    pub track_number: Option<u32>,
+    pub plays: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -355,6 +359,7 @@ pub enum SettingsSection {
     Downloads,
     Plugins,
     Audio,
+    Dev,
     About,
 }
 
@@ -386,11 +391,12 @@ impl PlaylistDensity {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Downloads,
         Self::Plugins,
         Self::Audio,
+        Self::Dev,
         Self::About,
     ];
 
@@ -400,6 +406,7 @@ impl SettingsSection {
             Self::Downloads => "Downloads",
             Self::Plugins => "Plugins",
             Self::Audio => "Audio",
+            Self::Dev => "Dev",
             Self::About => "About",
         }
     }
@@ -811,6 +818,9 @@ impl Session {
         title: String,
         artist: String,
         album: String,
+        genre: String,
+        year: Option<u32>,
+        track_number: Option<u32>,
     ) {
         let Some(&index) = self.index_by_id.get(&id) else {
             return;
@@ -824,6 +834,9 @@ impl Session {
             track.title = title;
             track.artist = artist;
             track.album = album;
+            track.genre = genre;
+            track.year = year.filter(|year| *year > 0);
+            track.track_number = track_number.filter(|number| *number > 0);
             track.lyrics =
                 catalog::lyrics_path_for(&track.title, &track.artist, &track.album, duration);
         }
@@ -1790,7 +1803,7 @@ impl Session {
                 }
                 if let Some(playing) = playing_playlist {
                     if playing != target {
-                        self.sync_playing_queue(&LibraryView::Playlist(playing));
+                        self.sync_playing_queue(&view_of_playlist_id(&playing));
                     }
                 }
             }
@@ -1864,14 +1877,17 @@ impl Session {
     }
 
     pub(crate) fn bars_playlist(&self) -> Option<&str> {
-        self.playing
-            .then(|| self.playing_playlist.as_deref())
-            .flatten()
+        let id = self.playing.then(|| self.playing_playlist.as_deref())??;
+        if crate::ui::plugins::model::is_virtual_playlist(id) {
+            None
+        } else {
+            Some(id)
+        }
     }
 
     pub(crate) fn drag_source(&self) -> LibraryView {
-        if let Some(id) = &self.playing_playlist {
-            return LibraryView::Playlist(id.clone());
+        if let Some(id) = self.playing_playlist.as_deref() {
+            return view_of_playlist_id(id);
         }
         if self.queue_matches(&LibraryView::Liked) {
             LibraryView::Liked
@@ -1880,12 +1896,17 @@ impl Session {
         }
     }
 
-    fn playing_source(&self, source: &LibraryView) -> bool {
-        match source {
-            LibraryView::Playlist(id) => self.playing_playlist.as_deref() == Some(id.as_str()),
-            LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_) => {
-                self.playing_playlist.is_none() && self.queue_matches(source)
+    pub(crate) fn playing_source(&self, source: &LibraryView) -> bool {
+        use crate::ui::plugins::model::{ALL_ID, LIKED_ID};
+        match (self.playing_playlist.as_deref(), source) {
+            (Some(id), LibraryView::All) => id == ALL_ID,
+            (Some(id), LibraryView::Liked) => id == LIKED_ID,
+            (Some(id), LibraryView::Playlist(playlist)) => id == playlist,
+            (Some(_), LibraryView::PluginPage(_)) => false,
+            (None, LibraryView::All | LibraryView::Liked | LibraryView::PluginPage(_)) => {
+                self.queue_matches(source)
             }
+            (None, LibraryView::Playlist(_)) => false,
         }
     }
 
@@ -2177,6 +2198,10 @@ impl Session {
                 path: path.to_string(),
                 cover: None,
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             });
             if self.link_staged(playlist_id, id, at) {
                 at = at.map(|index| index + 1);
@@ -2233,11 +2258,10 @@ impl Session {
             self.position = 0.0;
             self.output_pause();
         }
-        if self
-            .playing_playlist
-            .as_ref()
-            .is_some_and(|id| !self.playlists.iter().any(|playlist| &playlist.id == id))
-        {
+        if self.playing_playlist.as_ref().is_some_and(|id| {
+            !crate::ui::plugins::model::is_virtual_playlist(id)
+                && !self.playlists.iter().any(|playlist| &playlist.id == id)
+        }) {
             self.playing_playlist = None;
         }
         if let Some(id) = open_id {
@@ -2417,6 +2441,24 @@ impl Session {
         else {
             return;
         };
+        self.start_queue(ids, Some(id));
+    }
+
+    /// Starts All tracks or Liked the same way a playlist cover does: the full
+    /// list, from the top, or from a random track when shuffle is on. The open
+    /// view stays put. `__all__` / `__liked__` mark the queue so the playlist
+    /// that happens to be open is not treated as what is playing.
+    pub fn play_view(&mut self, view: &LibraryView) {
+        use crate::ui::plugins::model::{ALL_ID, LIKED_ID};
+        match view {
+            LibraryView::Playlist(id) => self.play_playlist(id),
+            LibraryView::PluginPage(_) => {}
+            LibraryView::All => self.start_queue(self.natural_ids(view), Some(ALL_ID)),
+            LibraryView::Liked => self.start_queue(self.natural_ids(view), Some(LIKED_ID)),
+        }
+    }
+
+    fn start_queue(&mut self, ids: Vec<TrackId>, playing_id: Option<&str>) {
         if ids.is_empty() {
             return;
         }
@@ -2426,8 +2468,8 @@ impl Session {
             ids[0]
         };
         self.play(start, ids);
-        if self.playing_playlist.as_deref() != Some(id) {
-            self.playing_playlist = Some(id.to_string());
+        if self.playing_playlist.as_deref() != playing_id {
+            self.playing_playlist = playing_id.map(str::to_string);
             self.remember_playback(true);
         }
     }
@@ -2443,11 +2485,17 @@ impl Session {
         let Some(current) = self.current else {
             return;
         };
-        let from_playlist = self.playing_playlist.as_deref().and_then(|id| {
-            self.playlists
-                .iter()
-                .find(|playlist| playlist.id == id)
-                .map(|playlist| playlist.track_ids.clone())
+        let from_playlist = self.playing_playlist.clone().and_then(|id| {
+            let view = view_of_playlist_id(&id);
+            match &view {
+                LibraryView::All | LibraryView::Liked => Some(self.natural_ids(&view)),
+                LibraryView::Playlist(playlist_id) => self
+                    .playlists
+                    .iter()
+                    .find(|playlist| &playlist.id == playlist_id)
+                    .map(|playlist| playlist.track_ids.clone()),
+                LibraryView::PluginPage(_) => None,
+            }
         });
         let mut ids = if let Some(ids) = from_playlist {
             ids
@@ -3496,6 +3544,10 @@ fn sample_tracks() -> Vec<Track> {
             path: String::new(),
             cover: None,
             lyrics: None,
+            year: None,
+            genre: String::new(),
+            track_number: None,
+            plays: 0,
         })
         .collect()
 }
@@ -3559,7 +3611,7 @@ impl Session {
         path: &str,
         playlist_id: Option<&str>,
     ) -> Result<(), String> {
-        use crate::ui::plugins::model::{is_virtual_playlist, ALL_ID, LIKED_ID};
+        use crate::ui::plugins::model::{ALL_ID, LIKED_ID};
 
         let id = self
             .track_by_path(path)
@@ -3574,29 +3626,31 @@ impl Session {
                 .map(|item| item.track_ids.clone())
                 .ok_or_else(|| "Playlist not found".to_string())?,
             None => {
-                if let Some(playlist) = &self.playing_playlist {
-                    if let Some(item) = self.playlists.iter().find(|item| &item.id == playlist) {
-                        if item.track_ids.contains(&id) {
-                            item.track_ids.clone()
-                        } else {
-                            vec![id]
-                        }
-                    } else {
-                        vec![id]
-                    }
-                } else {
-                    vec![id]
+                let playing = self.playing_playlist.clone();
+                match playing.as_deref() {
+                    Some(ALL_ID) => self.natural_ids(&LibraryView::All),
+                    Some(LIKED_ID) => self.natural_ids(&LibraryView::Liked),
+                    Some(playlist) => self
+                        .playlists
+                        .iter()
+                        .find(|item| item.id == playlist)
+                        .map(|item| {
+                            if item.track_ids.contains(&id) {
+                                item.track_ids.clone()
+                            } else {
+                                vec![id]
+                            }
+                        })
+                        .unwrap_or_else(|| vec![id]),
+                    None => vec![id],
                 }
             }
         };
         let requested = playlist_id.map(str::to_string);
         self.play(id, queue);
         if let Some(playlist) = requested {
-            if !is_virtual_playlist(&playlist) {
+            if self.playing_playlist.as_deref() != Some(playlist.as_str()) {
                 self.playing_playlist = Some(playlist);
-                self.remember_playback(true);
-            } else {
-                self.playing_playlist = None;
                 self.remember_playback(true);
             }
         }
@@ -3734,16 +3788,17 @@ impl Session {
             self.toggle_playback(Vec::new());
             return;
         }
-        let ids = if let Some(id) = &self.playing_playlist {
-            self.playlists
+        let ids = match self.playing_playlist.as_deref() {
+            Some(crate::ui::plugins::model::ALL_ID) => self.natural_ids(&LibraryView::All),
+            Some(crate::ui::plugins::model::LIKED_ID) => self.natural_ids(&LibraryView::Liked),
+            Some(id) => self
+                .playlists
                 .iter()
-                .find(|playlist| &playlist.id == id)
+                .find(|playlist| playlist.id == id)
                 .map(|playlist| playlist.track_ids.clone())
-                .unwrap_or_default()
-        } else if matches!(self.view, LibraryView::Liked) {
-            self.liked_ids()
-        } else {
-            self.tracks.iter().map(|track| track.id).collect()
+                .unwrap_or_default(),
+            None if matches!(self.view, LibraryView::Liked) => self.liked_ids(),
+            None => self.tracks.iter().map(|track| track.id).collect(),
         };
         self.toggle_playback(ids);
     }
@@ -4010,6 +4065,10 @@ impl Session {
             path: url.to_string(),
             cover: None,
             lyrics: None,
+            year: None,
+            genre: String::new(),
+            track_number: None,
+            plays: 0,
         });
         self.rebuild_indexes();
         if liked {
@@ -4235,6 +4294,18 @@ fn cover_mime(path: &std::path::Path) -> String {
         _ => "image/jpeg",
     }
     .to_string()
+}
+
+/// `__all__` and `__liked__` are queue markers, not rows in `playlists`.
+fn view_of_playlist_id(id: &str) -> LibraryView {
+    use crate::ui::plugins::model::{ALL_ID, LIKED_ID};
+    if id == ALL_ID {
+        LibraryView::All
+    } else if id == LIKED_ID {
+        LibraryView::Liked
+    } else {
+        LibraryView::Playlist(id.to_string())
+    }
 }
 
 fn next_playlist_label(playlists: &[Playlist]) -> String {
@@ -4657,6 +4728,47 @@ mod tests {
     }
 
     #[test]
+    fn play_view_starts_all_tracks_and_liked_like_a_playlist() {
+        use crate::ui::plugins::model::{ALL_ID, LIKED_ID};
+
+        let mut session = Session::preview();
+        session.view = LibraryView::Playlist("focus".into());
+        session.play_view(&LibraryView::All);
+        assert!(session.playing);
+        assert_eq!(session.current, Some(TrackId(0)));
+        assert_eq!(session.queue.len(), session.tracks.len());
+        assert_eq!(session.playing_playlist.as_deref(), Some(ALL_ID));
+        assert!(session.playing_source(&LibraryView::All));
+        assert!(!session.playing_source(&LibraryView::Liked));
+        assert!(!session.playing_source(&LibraryView::Playlist("focus".into())));
+        assert!(matches!(&session.view, LibraryView::Playlist(id) if id == "focus"));
+
+        session.shuffle = true;
+        session.rng = 1;
+        session.play_view(&LibraryView::All);
+        assert_eq!(session.current, Some(TrackId(1)));
+        assert_eq!(session.playing_playlist.as_deref(), Some(ALL_ID));
+
+        session.shuffle = false;
+        session.play_view(&LibraryView::Liked);
+        assert_eq!(session.queue, session.liked_order);
+        assert_eq!(session.current, Some(TrackId(0)));
+        assert!(session.track(TrackId(0)).is_some_and(|track| track.liked));
+        assert_eq!(session.playing_playlist.as_deref(), Some(LIKED_ID));
+        assert!(session.playing_source(&LibraryView::Liked));
+        assert!(!session.playing_source(&LibraryView::All));
+        assert!(matches!(&session.view, LibraryView::Playlist(id) if id == "focus"));
+
+        session.liked_order.clear();
+        for track in &mut session.tracks {
+            track.liked = false;
+        }
+        session.play_view(&LibraryView::Liked);
+        assert_eq!(session.playing_playlist.as_deref(), Some(LIKED_ID));
+        assert_eq!(session.current, Some(TrackId(0)));
+    }
+
+    #[test]
     fn reordering_the_playing_playlist_updates_the_queue_and_keeps_the_deck() {
         let mut session = Session::preview();
         session.view = LibraryView::Playlist("night".into());
@@ -4998,6 +5110,10 @@ mod tests {
                 path: r"Z:\Music\Street.mp3".into(),
                 cover: None,
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             },
             Track {
                 id: TrackId(4),
@@ -5009,6 +5125,10 @@ mod tests {
                 path: r"Z:\Music\Next.mp3".into(),
                 cover: None,
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             },
         ];
         let playlists = vec![Playlist {
@@ -5108,6 +5228,10 @@ mod tests {
                 path: r"Z:\Music\live.flac".into(),
                 cover: Some(cover.clone()),
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             },
             Track {
                 id: TrackId(2),
@@ -5119,6 +5243,10 @@ mod tests {
                 path: r"Z:\Music\live.flac#cue:1".into(),
                 cover: None,
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             },
             Track {
                 id: TrackId(3),
@@ -5130,6 +5258,10 @@ mod tests {
                 path: r"Z:\Music\live.flac#cue:2".into(),
                 cover: None,
                 lyrics: None,
+                year: None,
+                genre: String::new(),
+                track_number: None,
+                plays: 0,
             },
         ];
         session.playlists = vec![Playlist {
@@ -5376,7 +5508,7 @@ mod tests {
 
         assert!(session.plugin_open_page("user.other", "panel").is_err());
         session.plugin_open_page("user.panel", "panel").unwrap();
-        assert!(matches!(session.view, LibraryView::PluginPage(id) if id == "panel"));
+        assert!(matches!(&session.view, LibraryView::PluginPage(id) if id == "panel"));
 
         session.plugin_page_activate("panel", "scan");
         session.plugin_page_toggle("panel", "invert");

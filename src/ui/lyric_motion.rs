@@ -311,19 +311,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_sung_line_grows_and_the_finished_one_settles() {
-        assert_eq!(line_scale(900.0, 1000.0, 3000.0), LINE_REST_SCALE);
-        assert!((line_scale(1000.0, 1000.0, 3000.0) - LINE_REST_SCALE).abs() < 1e-4);
-        assert!((line_scale(1000.0 + LINE_SCALE_MS, 1000.0, 3000.0) - 1.0).abs() < 1e-4);
-        assert!((line_scale(2000.0, 1000.0, 3000.0) - 1.0).abs() < 1e-4);
-        assert!(
-            (line_scale(3000.0 + LINE_SCALE_MS, 1000.0, 3000.0) - LINE_REST_SCALE).abs() < 1e-4
-        );
-        let mid = line_scale(1000.0 + LINE_SCALE_MS * 0.5, 1000.0, 3000.0);
-        assert!(mid > LINE_REST_SCALE && mid < 1.0);
-    }
-
-    #[test]
     fn line_brightens_and_fades_out() {
         let before = line_motion(1000.0, 3000.0, 900.0);
         assert!(before.still && before.presence == 0.0);

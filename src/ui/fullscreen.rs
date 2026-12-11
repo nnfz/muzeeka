@@ -12,14 +12,15 @@ use gpui::{
     SpringAnimation, SpringConfig, Window, WindowControlArea,
 };
 
+use crate::ui::components::LikeButton;
 use crate::ui::cover::cover_art;
 use crate::ui::icons::{self, icon};
 use crate::ui::lyric_motion::{self, LineMotion};
+use crate::ui::lyric_words;
 use crate::ui::lyrics::{self, LyricLine, Lyrics, SyncType};
 use crate::ui::main_window::MainWindow;
 use crate::ui::session::{self, TrackId};
 use crate::ui::theme;
-use crate::ui::track_list::like_face;
 
 const APPEAR_SEC: f32 = 0.48;
 const CLOSE_SEC: f32 = 0.32;
@@ -36,17 +37,26 @@ const COLUMN_TOP_PAD: f32 = 80.;
 const CLOCK_LATE_S: f64 = 0.06;
 
 /// Braccato `--blyrics-line-height`.
-const LINE_HEIGHT: f32 = 1.333;
+const LINE_HEIGHT: f32 = 1.2;
 const BACKGROUND_SCALE: f32 = 0.65;
 /// Backing under a lead line. A line that is only backing keeps the line alpha.
 const BACKGROUND_OPACITY: f32 = 0.7;
 /// `--blyrics-padding: 2rem`. Two lines leave twice this much air between them.
-const LINE_PAD: f32 = 32.;
+const LINE_PAD: f32 = 18.;
 /// Padding of the hover box around a lyric line's own text. The row keeps the
 /// rest of `LINE_PAD`, so line spacing and text position do not change.
 const LINE_HOVER_PAD_X: f32 = 14.;
 const LINE_HOVER_PAD_Y: f32 = 8.;
 const WORD_SPACE_EM: f32 = 0.26;
+/// Blur in px for a line this many rows from the sung one, capped at the last.
+const BLUR_BY_DISTANCE: [f32; 4] = [0.0, 0.9, 1.8, 2.6];
+const BLUR_EASE_MS: f64 = 380.0;
+/// A blur below this is not worth an offscreen pass.
+const BLUR_MIN_PX: f32 = 0.2;
+/// Share of the lyric column's height over which lines fade at the top and bottom.
+const EDGE_FADE: f32 = 0.2;
+/// Credits under the lyrics.
+const CREDIT_H: f32 = 72.;
 
 pub(crate) struct Fullscreen {
     open: bool,
@@ -71,6 +81,7 @@ pub(crate) struct Fullscreen {
     full_frames: u8,
     scale_track: Option<TrackId>,
     scales: Vec<ScaleAnim>,
+    blurs: Vec<ScaleAnim>,
 }
 
 #[derive(Clone)]
@@ -90,15 +101,51 @@ struct GroupCache {
 }
 
 struct LineWrap {
+    main_track: Option<Track>,
+    back_track: Option<Track>,
     main: Vec<Vec<usize>>,
     back: Vec<Vec<usize>>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn scale_value(anim: &ScaleAnim, now: Instant) -> f32 {
-    let t = now.saturating_duration_since(anim.started).as_secs_f64()
-        / (lyric_motion::LINE_SCALE_MS / 1000.0);
+    eased_value(anim, now, lyric_motion::LINE_SCALE_MS)
+}
+
+fn eased_value(anim: &ScaleAnim, now: Instant, dur_ms: f64) -> f32 {
+    let t = now.saturating_duration_since(anim.started).as_secs_f64() / (dur_ms / 1000.0);
     let t = t.clamp(0.0, 1.0) as f32;
     anim.from + (anim.to - anim.from) * lyric_motion::EASE.at(t)
+}
+
+/// Eases `anims[index]` toward `target` over `dur_ms`. A new target starts from
+/// the value on screen, so a change mid-ease does not jump.
+fn step_anim(
+    anims: &mut Vec<ScaleAnim>,
+    index: usize,
+    target: f32,
+    now: Instant,
+    dur_ms: f64,
+) -> f32 {
+    if index >= anims.len() {
+        anims.resize(
+            index + 1,
+            ScaleAnim {
+                from: target,
+                to: target,
+                started: now - Duration::from_secs(1),
+            },
+        );
+    }
+    if (anims[index].to - target).abs() > 0.0008 {
+        let shown = eased_value(&anims[index], now, dur_ms);
+        anims[index] = ScaleAnim {
+            from: shown,
+            to: target,
+            started: now,
+        };
+    }
+    eased_value(&anims[index], now, dur_ms)
 }
 
 impl Fullscreen {
@@ -126,31 +173,26 @@ impl Fullscreen {
             full_frames: 3,
             scale_track: None,
             scales: Vec::new(),
+            blurs: Vec::new(),
         }
     }
 
     /// Paint scale follows the target over [`lyric_motion::LINE_SCALE_MS`].
     /// A seek changes the target at once, and the line still eases instead of jumping.
     fn step_scale(&mut self, index: usize, target: f32, now: Instant) -> f32 {
-        if index >= self.scales.len() {
-            self.scales.resize(
-                index + 1,
-                ScaleAnim {
-                    from: target,
-                    to: target,
-                    started: now - Duration::from_secs(1),
-                },
-            );
-        }
-        if (self.scales[index].to - target).abs() > 0.0008 {
-            let shown = scale_value(&self.scales[index], now);
-            self.scales[index] = ScaleAnim {
-                from: shown,
-                to: target,
-                started: now,
-            };
-        }
-        scale_value(&self.scales[index], now)
+        step_anim(
+            &mut self.scales,
+            index,
+            target,
+            now,
+            lyric_motion::LINE_SCALE_MS,
+        )
+    }
+
+    /// Blur radius follows the line's distance from the sung one, easing so a
+    /// line change does not pop the blur.
+    fn step_blur(&mut self, index: usize, target: f32, now: Instant) -> f32 {
+        step_anim(&mut self.blurs, index, target, now, BLUR_EASE_MS)
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -481,6 +523,10 @@ struct Measure {
     tops: Vec<f32>,
     heights: Vec<f32>,
     applied: Vec<f32>,
+    /// Height of the credit block after the last line, zero without one.
+    credit_h: f32,
+    /// Lyric line under the pointer. It is shown without blur.
+    hovered: Option<usize>,
 }
 
 impl Measure {
@@ -503,13 +549,21 @@ impl Measure {
 fn scroll_range(m: &Measure, untimed: bool) -> (f32, f32) {
     let content = m.content_h();
     if untimed || m.tops.is_empty() {
-        return (0.0, (content - m.view_h * 0.7).max(0.0));
+        let end = if m.credit_h > 0.0 {
+            content + m.credit_h - m.view_h
+        } else {
+            content - m.view_h * 0.7
+        };
+        return (0.0, end.max(0.0));
     }
     let place = |index: usize| {
         m.tops[index] + m.heights[index] * 0.5 - m.view_h * lyric_motion::TARGET_RATIO
     };
     let lo = place(0);
-    let hi = place(m.tops.len() - 1).max(lo);
+    let mut hi = place(m.tops.len() - 1).max(lo);
+    if m.credit_h > 0.0 {
+        hi = hi.max(content + m.credit_h - m.view_h);
+    }
     (lo, hi)
 }
 
@@ -595,6 +649,15 @@ fn duration_ms(duration: f64) -> u32 {
 struct Part {
     text: String,
     start_ms: f64,
+    /// `None` when the file does not time this word on its own.
+    end_ms: Option<f64>,
+}
+
+/// What word-by-word animation needs about one block of text: the window and
+/// width of every part, group by group.
+struct Track {
+    windows: Vec<Vec<lyric_words::Span>>,
+    widths: Vec<Vec<f32>>,
 }
 
 struct Group {
@@ -618,6 +681,19 @@ struct LineView {
     /// Multiplied into the text color. An element `opacity` below 1 costs a
     /// full-viewport offscreen pass in GPUI, so fades are painted as ink alpha.
     alpha: f32,
+    /// Viewport y of the top of this block's first text row, for the edge fade.
+    y0: f32,
+    /// Height of the lyric viewport. Zero turns the edge fade off.
+    view_h: f32,
+}
+
+/// How visible text is at `y` in the viewport: it fades out toward the top and
+/// bottom edges of the lyric column.
+fn edge_alpha(y: f32, view_h: f32) -> f32 {
+    if view_h <= 0.0 {
+        return 1.0;
+    }
+    smoothstep(0.0, view_h * EDGE_FADE, y.min(view_h - y))
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -666,6 +742,7 @@ fn line_parts(text: &str, start_ms: f64) -> Vec<Part> {
             parts.push(Part {
                 text: std::mem::take(&mut token),
                 start_ms,
+                end_ms: None,
             });
         }
     }
@@ -673,6 +750,7 @@ fn line_parts(text: &str, start_ms: f64) -> Vec<Part> {
         parts.push(Part {
             text: token,
             start_ms,
+            end_ms: None,
         });
     }
     parts
@@ -689,35 +767,193 @@ fn backing_is_the_line(line: &LyricLine, backs: &[Part]) -> bool {
 }
 
 fn line_groups(line: &LyricLine) -> (Vec<Group>, Vec<Group>) {
-    let backs: Vec<Part> = line
-        .parts
-        .iter()
-        .filter(|part| part.background)
-        .map(|part| Part {
-            text: part.words.clone(),
-            start_ms: line.start_ms as f64,
-        })
-        .collect();
+    let timed = |background: bool| -> Vec<Part> {
+        line.parts
+            .iter()
+            .filter(|part| part.background == background)
+            .map(|part| Part {
+                text: part.words.clone(),
+                start_ms: part.start_ms as f64,
+                end_ms: Some(part.start_ms as f64 + part.duration_ms as f64),
+            })
+            .collect()
+    };
+    let backs = timed(true);
+    let sung = timed(false);
     let main = if backing_is_the_line(line, &backs) {
         Vec::new()
+    } else if !sung.is_empty() {
+        // Word-by-word text: each word and syllable lights at its own time.
+        groups_of(sung)
     } else {
         groups_of(line_parts(&line.words, line.start_ms as f64))
     };
     (main, groups_of(backs))
 }
 
-fn group_element(group: &Group, view: LineView, font: f32, pull_next: bool) -> AnyElement {
-    let text: String = group.parts.iter().map(|part| part.text.as_str()).collect();
-    let start = group.parts.first().map(|part| part.start_ms).unwrap_or(0.0);
-    let ink = if view.detailed {
+/// Fill windows of each timed part, or `None` when any part has no timing of its own.
+fn word_windows(groups: &[Group], line_start: Option<f64>) -> Option<Vec<lyric_words::Span>> {
+    let parts: Vec<&Part> = groups.iter().flat_map(|group| &group.parts).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            Some(lyric_words::window_of(
+                (part.start_ms, part.end_ms?),
+                parts.get(index + 1).map(|next| next.start_ms),
+                line_start.filter(|_| index == 0),
+            ))
+        })
+        .collect()
+}
+
+fn song_pace(lines: &[(Vec<Group>, Vec<Group>)]) -> f64 {
+    lyric_words::pace_limit(lines.iter().flat_map(|(main, _)| {
+        main.iter()
+            .flat_map(|group| &group.parts)
+            .map(|part| part.text.as_str())
+            .zip(word_windows(main, None).unwrap_or_default())
+    }))
+}
+
+fn track_of(
+    window: &mut Window,
+    groups: &[Group],
+    line_start: f64,
+    pace: f64,
+    font_px: f32,
+    weight: gpui::FontWeight,
+) -> Option<Track> {
+    let mut windows = word_windows(groups, Some(line_start))?;
+    let texts: Vec<&str> = groups
+        .iter()
+        .flat_map(|group| &group.parts)
+        .map(|part| part.text.as_str())
+        .collect();
+    lyric_words::paced(&mut windows, &texts, pace);
+    let mut windows = windows.into_iter();
+    Some(Track {
+        windows: groups
+            .iter()
+            .map(|group| windows.by_ref().take(group.parts.len()).collect())
+            .collect(),
+        widths: groups
+            .iter()
+            .map(|group| {
+                group
+                    .parts
+                    .iter()
+                    .map(|part| text_width(window, &part.text, font_px, weight))
+                    .collect()
+            })
+            .collect(),
+    })
+}
+
+/// A row of a word-synced line. Its words are animated by [`lyric_words`].
+fn karaoke_row(
+    groups: &[Group],
+    indices: &[usize],
+    track: &Track,
+    view: LineView,
+    font: f32,
+) -> gpui::Div {
+    let gap = font * WORD_SPACE_EM;
+    // Left edge of every word, matching the flex layout below.
+    let mut lefts = Vec::with_capacity(indices.len());
+    let mut x = 0.0;
+    for &index in indices {
+        lefts.push(x);
+        x += track.widths[index].iter().sum::<f32>();
+        if groups[index].space_after {
+            x += gap;
+        }
+    }
+    let reveal = lyric_words::reveal(
+        indices.iter().zip(&lefts).flat_map(|(&index, &left)| {
+            track.windows[index].iter().zip(&track.widths[index]).scan(
+                left,
+                |x, (&span, &width)| {
+                    let from = *x;
+                    *x += width;
+                    Some((span, from, *x))
+                },
+            )
+        }),
+        view.now_ms,
+        font,
+    );
+    let last = indices.len().saturating_sub(1);
+    div()
+        .flex()
+        .flex_row()
+        .gap_x(px(gap))
+        .children(indices.iter().enumerate().map(|(place, &index)| {
+            let group = &groups[index];
+            lyric_words::Word {
+                pieces: group
+                    .parts
+                    .iter()
+                    .zip(&track.windows[index])
+                    .zip(&track.widths[index])
+                    .map(|((part, &window), &width)| lyric_words::Piece {
+                        text: part.text.clone().into(),
+                        window,
+                        width,
+                    })
+                    .collect(),
+                font,
+                line_height: font * LINE_HEIGHT,
+                base: white_a(view.base * view.alpha),
+                singing: view.detailed.then(|| lyric_words::Singing {
+                    now: view.now_ms,
+                    reveal,
+                    x: lefts[place],
+                    ends_row: place == last,
+                    lit: white_a(view.motion.highlight * view.alpha),
+                    settle: view.motion.highlight,
+                }),
+                pull: if !group.space_after && place < last {
+                    gap
+                } else {
+                    0.0
+                },
+            }
+        }))
+}
+
+fn part_ink(start: f64, view: LineView) -> f32 {
+    if view.detailed {
         let since = (view.now_ms - start) as f32;
         let fade = lyric_motion::line_synced_fade(since) * view.motion.highlight;
         fade + view.base * (1.0 - fade)
     } else {
         view.base
-    };
+    }
+}
+
+fn group_element(group: &Group, view: LineView, font: f32, pull_next: bool) -> AnyElement {
+    if group.parts.len() > 1 {
+        // A word sung in syllables: each syllable brightens on its own time.
+        return div()
+            .flex()
+            .flex_row()
+            .whitespace_nowrap()
+            .when(pull_next, |el| el.mr(px(font * -WORD_SPACE_EM)))
+            .children(group.parts.iter().map(|part| {
+                div()
+                    .text_color(white_a(part_ink(part.start_ms, view) * view.alpha))
+                    .child(part.text.clone())
+            }))
+            .into_any_element();
+    }
+    let text: String = group.parts.iter().map(|part| part.text.as_str()).collect();
+    let start = group.parts.first().map(|part| part.start_ms).unwrap_or(0.0);
     div()
-        .text_color(white_a(ink * view.alpha))
+        .text_color(white_a(part_ink(start, view) * view.alpha))
         .whitespace_nowrap()
         .when(pull_next, |el| el.mr(px(font * -WORD_SPACE_EM)))
         .child(text)
@@ -730,17 +966,21 @@ fn word_row(
     view: LineView,
     font: f32,
     align: Align,
+    track: Option<&Track>,
 ) -> gpui::Div {
     let last = indices.len().saturating_sub(1);
-    let row = div()
-        .flex()
-        .flex_row()
-        .gap_x(px(font * WORD_SPACE_EM))
-        .children(indices.iter().enumerate().filter_map(|(place, index)| {
-            let group = groups.get(*index)?;
-            let pull_next = !group.space_after && place < last;
-            Some(group_element(group, view, font, pull_next))
-        }));
+    let row = match track {
+        Some(track) => karaoke_row(groups, indices, track, view, font),
+        None => div()
+            .flex()
+            .flex_row()
+            .gap_x(px(font * WORD_SPACE_EM))
+            .children(indices.iter().enumerate().filter_map(|(place, index)| {
+                let group = groups.get(*index)?;
+                let pull_next = !group.space_after && place < last;
+                Some(group_element(group, view, font, pull_next))
+            })),
+    };
     match align {
         Align::Start => row.justify_start(),
         Align::Center => row.justify_center(),
@@ -942,31 +1182,48 @@ fn text_block(
     view: LineView,
     font: f32,
     align: Align,
+    track: Option<&Track>,
 ) -> gpui::Div {
     let rows = resolved_rows(groups.len(), planned);
-    div().flex().flex_col().children(
-        rows.iter()
-            .map(|row| word_row(groups, row, view, font, align)),
-    )
+    let pitch = font * LINE_HEIGHT;
+    div()
+        .flex()
+        .flex_col()
+        .children(rows.iter().enumerate().map(|(place, row)| {
+            let fade = edge_alpha(view.y0 + (place as f32 + 0.5) * pitch, view.view_h);
+            let row_view = LineView {
+                alpha: view.alpha * fade,
+                ..view
+            };
+            word_row(groups, row, row_view, font, align, track)
+        }))
 }
 
 fn lyric_line(
     main: &[Group],
     back: &[Group],
-    main_rows: &[Vec<usize>],
-    back_rows: &[Vec<usize>],
+    wrap: &LineWrap,
     view: LineView,
     font: f32,
     align: Align,
 ) -> AnyElement {
     let back_font = font * BACKGROUND_SCALE;
-    let back_view = if main.is_empty() {
-        view
+    let (main_rows, back_rows) = (&wrap.main, &wrap.back);
+    let main_track = wrap.main_track.as_ref();
+    let back_track = wrap.back_track.as_ref();
+    let main_height = if main.is_empty() {
+        0.0
     } else {
-        LineView {
-            alpha: view.alpha * BACKGROUND_OPACITY,
-            ..view
-        }
+        resolved_rows(main.len(), main_rows).len() as f32 * font * LINE_HEIGHT + font * 0.1
+    };
+    let back_view = LineView {
+        alpha: if main.is_empty() {
+            view.alpha
+        } else {
+            view.alpha * BACKGROUND_OPACITY
+        },
+        y0: view.y0 + main_height,
+        ..view
     };
     div()
         .flex()
@@ -977,11 +1234,11 @@ fn lyric_line(
         })
         .when(matches!(align, Align::End), |column| column.items_end())
         .when(!main.is_empty(), |column| {
-            column.child(text_block(main, main_rows, view, font, align))
+            column.child(text_block(main, main_rows, view, font, align, main_track))
         })
         .when(!back.is_empty(), |column| {
             column.child(
-                text_block(back, back_rows, back_view, back_font, align)
+                text_block(back, back_rows, back_view, back_font, align, back_track)
                     .when(!main.is_empty(), |row| row.mt(px(font * 0.1)))
                     .text_size(px(back_font))
                     .line_height(px(back_font * LINE_HEIGHT))
@@ -1599,12 +1856,11 @@ impl MainWindow {
         let title = track.title.clone();
         let artist = track.artist.clone();
         let liked = track.liked;
-        let like = self.like_handlers(
-            SharedString::from(format!("fs-like-{}", id.0)),
-            id,
-            false,
-            cx,
-        );
+        let like = LikeButton::new(SharedString::from(format!("fs-like-{}", id.0)), liked)
+            .slot(40.)
+            .icon_size(22.)
+            .idle(theme::text())
+            .track(self, id, cx);
         let on_cover_menu = cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
             cx.stop_propagation();
             this.open_track_menu(id, event.position, window, cx);
@@ -1700,14 +1956,7 @@ impl MainWindow {
                                                 .child(artist.clone()),
                                         ),
                                 )
-                                .child(div().occlude().child(like_face(
-                                    like,
-                                    liked,
-                                    40.,
-                                    22.,
-                                    theme::text(),
-                                    false,
-                                ))),
+                                .child(div().occlude().child(like)),
                         )
                 },
             ))
@@ -1734,9 +1983,9 @@ impl MainWindow {
             .line_offsets(id, lines, scroll_time, untimed);
         let ready = offsets.is_some();
         let offsets = offsets.unwrap_or_else(|| vec![0.; lines.len()]);
-        let (tops, heights, view_h) = {
+        let (tops, heights, view_h, hovered_line) = {
             let m = self.fullscreen.measure.borrow();
-            (m.tops.clone(), m.heights.clone(), m.view_h)
+            (m.tops.clone(), m.heights.clone(), m.view_h, m.hovered)
         };
         let font = (vw * 0.026).clamp(26., 44.);
         let pulse = 0.82 + 0.18 * ((time * 3.0).sin() as f32 * 0.5 + 0.5);
@@ -1752,10 +2001,31 @@ impl MainWindow {
         let text_w = ((vw * 0.5 - 56.).max(200.) - 28.).max(80.);
         let wrap_key = ((font * 10.0).round() as i32, (text_w * 2.0).round() as i32);
         if groups.wrap_key != Some(wrap_key) || groups.wraps.len() != groups.lines.len() {
+            let rich = lyr.sync == SyncType::Rich;
+            let pace = song_pace(&groups.lines);
             groups.wraps = groups
                 .lines
                 .iter()
-                .map(|(main, back)| LineWrap {
+                .zip(lines.iter())
+                .map(|((main, back), line)| LineWrap {
+                    main_track: track_of(
+                        window,
+                        main,
+                        line.start_ms as f64,
+                        pace,
+                        font,
+                        gpui::FontWeight::BOLD,
+                    )
+                    .filter(|_| rich),
+                    back_track: track_of(
+                        window,
+                        back,
+                        line.start_ms as f64,
+                        pace,
+                        font * BACKGROUND_SCALE,
+                        gpui::FontWeight::MEDIUM,
+                    )
+                    .filter(|_| rich),
                     main: measure_rows(window, main, font, gpui::FontWeight::BOLD, text_w),
                     back: measure_rows(
                         window,
@@ -1787,6 +2057,7 @@ impl MainWindow {
         if self.fullscreen.scale_track != Some(id) {
             self.fullscreen.scale_track = Some(id);
             self.fullscreen.scales.clear();
+            self.fullscreen.blurs.clear();
         }
         let mut rows: Vec<AnyElement> = Vec::with_capacity(lines.len());
         for (index, line) in lines.iter().enumerate() {
@@ -1799,6 +2070,17 @@ impl MainWindow {
             } else {
                 1.0
             };
+            // Text fades per row, so a tall line dims only where it nears the edge.
+            let line_top = tops.get(index).copied().unwrap_or(0.) - offset;
+            let line_h = heights.get(index).copied().unwrap_or(0.);
+            let text_y0 = line_top + LINE_PAD;
+            let text_h = (line_h - LINE_PAD * 2.0).max(0.0);
+            let line_edge = edge_alpha(text_y0 + font * LINE_HEIGHT * 0.5, view_h)
+                .max(edge_alpha(text_y0 + text_h * 0.5, view_h))
+                .max(edge_alpha(
+                    text_y0 + text_h - font * LINE_HEIGHT * 0.5,
+                    view_h,
+                ));
             let centered = line.agent.as_deref() == Some("v1000");
             let right = !centered && matches!(line.agent.as_deref(), Some("v2") | Some("v3"));
             let seekable = !untimed;
@@ -1871,16 +2153,35 @@ impl MainWindow {
                 lyric_motion::LINE_REST_SCALE
             };
             let paint = self.fullscreen.step_scale(index, grown * size_mult, wall);
-            let row_alpha = if !untimed && line.instrumental {
+            let blur_target = if untimed || line.instrumental || hovered_line == Some(index) {
+                0.0
+            } else {
+                BLUR_BY_DISTANCE[(distance.max(0) as usize).min(BLUR_BY_DISTANCE.len() - 1)]
+            };
+            let blur = self.fullscreen.step_blur(index, blur_target, wall);
+            let text_line = !untimed && !line.instrumental;
+            let row_alpha = if text_line {
+                1.0
+            } else if !untimed {
                 edge * depth_opacity
             } else {
                 edge
             };
-            let hidden = row_alpha <= 0.002;
+            let hidden = if text_line {
+                line_edge <= 0.002
+            } else {
+                row_alpha <= 0.002
+            };
             // An off-screen row keeps only its measured box. Building and laying out
             // every word of every line each frame cost more than painting them.
             let height = heights.get(index).copied().unwrap_or(0.);
             if hidden && ready && full_frames == 0 && height > 0.0 {
+                // A placeholder has no hover probe to clear this itself.
+                let mut m = measure.borrow_mut();
+                if m.hovered == Some(index) {
+                    m.hovered = None;
+                }
+                drop(m);
                 rows.push(
                     div()
                         .relative()
@@ -1926,23 +2227,50 @@ impl MainWindow {
                     base: line_ink(distance),
                     detailed: !motion.still,
                     alpha: row_alpha,
+                    y0: text_y0,
+                    view_h,
                 };
                 let (main, back) = &groups.lines[index];
                 let wrap = &groups.wraps[index];
                 // Always under the transform, even at 1.0: glyphs inside it render
                 // in grayscale, and a switch to subpixel at full size read as the
                 // text changing weight.
-                glyph_scale(
-                    lyric_line(main, back, &wrap.main, &wrap.back, view, font, align),
+                let line = glyph_scale(
+                    lyric_line(main, back, wrap, view, font, align),
                     paint,
                     align,
+                );
+                div()
+                    .when(blur >= BLUR_MIN_PX, |el| el.blur(px(blur)))
+                    .child(line)
+                    .into_any_element()
+            };
+            // Checked on every layout, not on mouse events: the lyrics also scroll
+            // under a pointer that does not move.
+            let hover_probe = {
+                let measure = measure.clone();
+                canvas(
+                    move |bounds, window, _| {
+                        let over = bounds.contains(&window.mouse_position());
+                        let mut m = measure.borrow_mut();
+                        if over != (m.hovered == Some(index)) {
+                            m.hovered = over.then_some(index);
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
                 )
-                .into_any_element()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
             };
             // The hover box, click target and cursor hug the line's own text. The
             // row around it keeps the full width and the rest of the padding.
             let line_box = div()
                 .id(arm_id.clone())
+                .relative()
                 .max_w_full()
                 .flex()
                 .flex_col()
@@ -1952,6 +2280,7 @@ impl MainWindow {
                 .when(right, |el| el.text_right())
                 .when(centered, |el| el.text_center())
                 .child(content)
+                .when(seekable, |row| row.child(hover_probe))
                 .when(seekable, |row| {
                     row.cursor_pointer()
                         .hover_style(|style| style.bg(white_a(0.06)))
@@ -1997,6 +2326,11 @@ impl MainWindow {
             rows.push(row.into_any_element());
         }
         self.fullscreen.groups = groups;
+        if self.fullscreen.blurs.iter().any(|blur| {
+            wall.saturating_duration_since(blur.started).as_millis() < BLUR_EASE_MS as u128 + 30
+        }) {
+            window.request_animation_frame();
+        }
         if self.fullscreen.full_frames > 0 {
             self.fullscreen.full_frames -= 1;
             window.request_animation_frame();
@@ -2023,6 +2357,20 @@ impl MainWindow {
             .bottom(px(0.))
         };
 
+        let credit = {
+            let mut bits: Vec<String> = Vec::new();
+            if let Some(source) = lyr.source.as_deref() {
+                bits.push(format!("Source: {source}"));
+            }
+            if !lyr.writers.is_empty() {
+                bits.push(format!("Written by {}", lyr.writers.join(", ")));
+            }
+            (!bits.is_empty()).then(|| bits.join("  ·  "))
+        };
+
+        let last_offset = offsets.last().copied().unwrap_or(0.0);
+        self.fullscreen.measure.borrow_mut().credit_h =
+            if credit.is_some() { CREDIT_H } else { 0.0 };
         let panel = div()
             .id("fs-lyrics")
             .relative()
@@ -2055,7 +2403,27 @@ impl MainWindow {
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(theme::white())
                     .when(!ready, |column| column.invisible())
-                    .children(rows),
+                    .children(rows)
+                    .when_some(credit, |column, text| {
+                        // The credit is the last thing in the column, so it
+                        // appears when the lyrics are scrolled to the end.
+                        column.child(
+                            div()
+                                .relative()
+                                .top(px(-last_offset))
+                                .w_full()
+                                .h(px(CREDIT_H))
+                                .pt(px(CREDIT_H - 30.))
+                                .px(px(LINE_HOVER_PAD_X))
+                                .flex()
+                                .items_start()
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(white_a(0.4))
+                                .child(text),
+                        )
+                    }),
             )
             .into_any_element();
         (panel, ready)
@@ -2092,6 +2460,7 @@ mod tests {
         Part {
             text: text.into(),
             start_ms: 0.0,
+            end_ms: None,
         }
     }
 
@@ -2127,6 +2496,44 @@ mod tests {
             .map(|group| group.parts.iter().map(|part| part.text.as_str()).collect())
             .collect();
         assert_eq!(words, vec!["Hello", "big", "世", "界"]);
+    }
+
+    #[test]
+    fn word_synced_lines_keep_each_words_own_start() {
+        let line = LyricLine {
+            start_ms: 1000,
+            duration_ms: 3000,
+            words: "Hello world".into(),
+            parts: vec![
+                lyrics::LyricPart {
+                    start_ms: 1000,
+                    duration_ms: 500,
+                    words: "Hello ".into(),
+                    background: false,
+                },
+                lyrics::LyricPart {
+                    start_ms: 2500,
+                    duration_ms: 500,
+                    words: "world".into(),
+                    background: false,
+                },
+            ],
+            instrumental: false,
+            agent: None,
+        };
+        let (main, back) = line_groups(&line);
+        assert!(back.is_empty());
+        assert_eq!(main.len(), 2);
+        assert_eq!(main[0].parts[0].start_ms, 1000.0);
+        assert_eq!(main[1].parts[0].start_ms, 2500.0);
+    }
+
+    #[test]
+    fn text_fades_toward_the_column_edges() {
+        assert_eq!(edge_alpha(0.0, 600.0), 0.0);
+        assert!(edge_alpha(40.0, 600.0) < 1.0);
+        assert_eq!(edge_alpha(300.0, 600.0), 1.0);
+        assert!(edge_alpha(590.0, 600.0) < edge_alpha(500.0, 600.0));
     }
 
     #[test]

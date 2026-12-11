@@ -52,6 +52,7 @@ pub struct MainWindow {
     pub(crate) drag: Option<SliderDrag>,
     pub(crate) album_width: f32,
     pub(crate) album_resize: Option<(Pixels, f32)>,
+    pub(crate) columns: crate::ui::track_list::TrackColumns,
     pub(crate) hovered_track: Option<TrackId>,
     pub(crate) hovered_ui: Option<SharedString>,
     pub(crate) hovered_cover: Option<SharedString>,
@@ -96,6 +97,8 @@ pub struct MainWindow {
     pub(crate) listed: Option<crate::ui::track_list::ListedTracks>,
     pub(crate) show_remaining: bool,
     pub(crate) fullscreen: crate::ui::fullscreen::Fullscreen,
+    /// Lottie clips. Separate from this window: a frame is drawn while the root view is borrowed.
+    pub(crate) lottie: gpui::Entity<crate::ui::lottie::Stage>,
     _tick: Task<()>,
 }
 
@@ -109,6 +112,9 @@ enum PopMenu {
     },
     Playlist {
         id: String,
+        at: gpui::Point<Pixels>,
+    },
+    Columns {
         at: gpui::Point<Pixels>,
     },
     Rename {
@@ -279,6 +285,12 @@ impl MainWindow {
 
     pub(crate) fn smooth_spring(on: bool) -> SpringAnimation<bool> {
         SpringAnimation::new(Self::smooth_config()).to(on)
+    }
+
+    /// Heart color. Critically damped, so the tint does not overshoot.
+    /// About twice as fast as [`Self::smooth_spring`]: near the target in ~110ms.
+    pub(crate) fn tint_spring(on: bool) -> SpringAnimation<bool> {
+        SpringAnimation::new(SpringConfig::new(1296.0, 72.0, 1.0)).to(on)
     }
 
     pub(crate) fn smooth_spring_px(offset: f32) -> SpringAnimation<gpui::Pixels> {
@@ -471,6 +483,7 @@ impl MainWindow {
                 break;
             }
         });
+        let lottie = cx.new(|_| crate::ui::lottie::Stage::default());
 
         Self {
             session,
@@ -488,6 +501,7 @@ impl MainWindow {
             drag: None,
             album_width: crate::ui::track_list::COL_ALBUM,
             album_resize: None,
+            columns: crate::ui::track_list::TrackColumns::load(),
             hovered_track: None,
             hovered_ui: None,
             hovered_cover: None,
@@ -529,6 +543,7 @@ impl MainWindow {
             listed: None,
             show_remaining: session::load_remaining_time(),
             fullscreen: crate::ui::fullscreen::Fullscreen::new(),
+            lottie,
             _tick: tick,
         }
     }
@@ -1409,6 +1424,20 @@ impl MainWindow {
         cx.notify();
     }
 
+    pub(crate) fn open_column_menu(
+        &mut self,
+        at: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_rename_if_editing(window, cx);
+        self.armed_ui = None;
+        self.reset_menu_scroll();
+        self.menu = PopMenu::Columns { at };
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     pub(crate) fn renaming_id(&self) -> Option<&str> {
         match &self.menu {
             PopMenu::Rename { id } => Some(id.as_str()),
@@ -1774,12 +1803,15 @@ impl MainWindow {
             return div().into_any_element();
         }
         let at = match self.menu {
-            PopMenu::Track { at, .. } | PopMenu::Playlist { at, .. } => at,
+            PopMenu::Track { at, .. } | PopMenu::Playlist { at, .. } | PopMenu::Columns { at } => {
+                at
+            }
             PopMenu::None | PopMenu::Rename { .. } => return div().into_any_element(),
         };
         let panel = match self.menu.clone() {
             PopMenu::Track { .. } => self.track_menu(window, cx),
             PopMenu::Playlist { .. } => self.playlist_menu(window, cx),
+            PopMenu::Columns { .. } => self.column_menu(window, cx),
             PopMenu::None | PopMenu::Rename { .. } => return div().into_any_element(),
         };
         div()
@@ -2019,6 +2051,60 @@ impl MainWindow {
                 cx,
             )))
             .into_any_element()
+    }
+
+    fn column_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let items: Vec<AnyElement> = crate::ui::track_list::ListColumn::ORDER
+            .into_iter()
+            .map(|column| self.column_choice(column, cx))
+            .collect();
+        self.menu_frame("column-menu", Scroller::Menu, 168., items, window, cx)
+    }
+
+    fn column_choice(
+        &mut self,
+        column: crate::ui::track_list::ListColumn,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = self.columns.on(column);
+        let id = SharedString::from(format!("column-{}", column.key()));
+        let arm = id.clone();
+        let up = id.clone();
+        let row = crate::ui::menu::row(div().id(id), crate::ui::menu::Tone::Normal)
+            .child(
+                div()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .flex_shrink_0()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(if on {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .when(on, |mark| mark.bg(theme::accent())),
+            )
+            .child(column.label());
+        row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.arm(arm.clone(), false);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                if !this.armed(up.as_ref()) {
+                    return;
+                }
+                this.columns = this.columns.toggle(column);
+                this.columns.store();
+                cx.notify();
+            }),
+        )
+        .into_any_element()
     }
 
     fn playlist_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

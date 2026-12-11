@@ -163,11 +163,7 @@ pub(crate) fn commit(staging: &Path, dest: &Path) -> Result<(), String> {
     swap_tree(staging, dest)
 }
 
-fn fetch_one(
-    agent: &Agent,
-    commit: &str,
-    folder: &str,
-) -> Result<Option<CatalogPlugin>, String> {
+fn fetch_one(agent: &Agent, commit: &str, folder: &str) -> Result<Option<CatalogPlugin>, String> {
     let path = format!("{folder}/plugin.json");
     let Some(bytes) = read_plugin_file(agent, commit, &path)? else {
         return Ok(None);
@@ -875,7 +871,9 @@ mod tests {
         let sha = "801cfba8c445145b48ddfac2612f9f11f4ba0e02";
         assert_eq!(
             raw_url(sha, "remote/plugin.json"),
-            format!("https://raw.githubusercontent.com/nnfz/muzeeka-plugins/{sha}/remote/plugin.json")
+            format!(
+                "https://raw.githubusercontent.com/nnfz/muzeeka-plugins/{sha}/remote/plugin.json"
+            )
         );
         assert_eq!(
             cdn_url(sha, "remote/plugin.json"),

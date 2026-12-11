@@ -33,6 +33,10 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
 
+# Bodymovin / Lottie. ThorVG rasterizes one frame into a buffer; GPUI uploads it.
+# Local crate: the crates.io package runs bindgen and stops without libclang.
+thorvg-sys = { path = "third_party/thorvg-sys" }
+
 # Discord RPC
 discord-rich-presence = "1.1"
 

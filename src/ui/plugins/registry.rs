@@ -406,10 +406,7 @@ fn include_plugin_dir(name: &str) -> bool {
 }
 
 fn ensure_deletable(root: &Path, dir: &Path) -> Result<(), String> {
-    let name = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
+    let name = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
     if !include_plugin_dir(name) {
         return Err(format!("Refusing to delete '{name}'"));
     }
@@ -501,10 +498,7 @@ mod tests {
 
     #[test]
     fn uninstall_only_deletes_a_plugin_folder_inside_the_plugins_root() {
-        let root = std::env::temp_dir().join(format!(
-            "muzeeka-uninstall-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("muzeeka-uninstall-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("remote")).unwrap();
         fs::create_dir_all(root.join("sdk")).unwrap();

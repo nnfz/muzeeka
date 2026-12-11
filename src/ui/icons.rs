@@ -79,8 +79,10 @@ pub const LYRICS: &[u8] = include_bytes!("src/icons/svgs/text.svg");
 pub const LYRICS_OFF: &[u8] = include_bytes!("src/icons/svgs/textclose.svg");
 pub const CLOSE_FULLSCREEN: &[u8] = include_bytes!("src/icons/svgs/closefullscreen.svg");
 
-pub const HEART: &[u8] = include_bytes!("src/icons/svgs/heart.svg");
+// pub const HEART: &[u8] = include_bytes!("src/icons/svgs/heart.svg");
 pub const HEART_FILLED: &[u8] = include_bytes!("src/icons/svgs/heartfilled.svg");
+/// Like motion. Frame 0 is the empty heart, the last frame is the filled one.
+pub const HEART_LOTTIE: &[u8] = include_bytes!("src/icons/svgs/heart.json");
 
 pub const OPTIONS: &[u8] = include_bytes!("src/icons/svgs/options.svg");
 pub const SEARCH: &[u8] = include_bytes!("src/icons/svgs/search.svg");

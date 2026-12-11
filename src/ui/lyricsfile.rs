@@ -131,7 +131,10 @@ fn read_line(node: &Node) -> Result<Option<RawLine>, ()> {
         }
         words.clear();
     }
-    let Some(start_ms) = map_node(map, "start_ms").and_then(node_i64).filter(|ms| *ms >= 0) else {
+    let Some(start_ms) = map_node(map, "start_ms")
+        .and_then(node_i64)
+        .filter(|ms| *ms >= 0)
+    else {
         return Ok(None);
     };
     let start_ms = start_ms as u64;
@@ -225,11 +228,8 @@ fn time_lines(mut lines: Vec<RawLine>, song_ms: u64, file_duration: Option<u64>)
             .map(|line| line.start_ms)
             .find(|start_ms| *start_ms > start);
         let line_end = explicit.unwrap_or_else(|| next_start.unwrap_or(song_end).max(start + 1));
-        let overlaps_next = explicit.is_some_and(|end| {
-            lines
-                .get(index + 1)
-                .is_some_and(|next| next.start_ms < end)
-        });
+        let overlaps_next = explicit
+            .is_some_and(|end| lines.get(index + 1).is_some_and(|next| next.start_ms < end));
         let mut words = Vec::with_capacity(lines[index].words.len());
         let starts: Vec<u64> = lines[index]
             .words
@@ -243,7 +243,13 @@ fn time_lines(mut lines: Vec<RawLine>, song_ms: u64, file_duration: Option<u64>)
             let end = word
                 .end_ms
                 .filter(|end| *end >= word_start)
-                .or_else(|| starts.iter().copied().filter(|start| *start > word_start).min())
+                .or_else(|| {
+                    starts
+                        .iter()
+                        .copied()
+                        .filter(|start| *start > word_start)
+                        .min()
+                })
                 .or_else(|| {
                     if overlaps_next {
                         return None;
@@ -319,7 +325,9 @@ fn separate_words(line_text: &str, words: &mut [FileWord]) {
 }
 
 fn map_node<'a>(map: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
-    map.iter().find(|(name, _)| name == key).map(|(_, node)| node)
+    map.iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, node)| node)
 }
 
 fn node_i64(node: &Node) -> Option<i64> {
@@ -915,7 +923,10 @@ fn block_header(header: &str) -> Option<(BlockStyle, Chomp, Option<usize>)> {
         }
         index += 1;
     }
-    header[index..].trim().is_empty().then_some((style, chomp, indent))
+    header[index..]
+        .trim()
+        .is_empty()
+        .then_some((style, chomp, indent))
 }
 
 fn finish_block(pieces: &[String], style: BlockStyle, chomp: Chomp) -> String {
@@ -1428,9 +1439,7 @@ metadata:
             Lyricsfile::Invalid
         ));
         assert!(matches!(
-            document(
-                "version: '1.0'\nmetadata:\n  title: T\n  title: Twice\n  artist: A\n"
-            ),
+            document("version: '1.0'\nmetadata:\n  title: T\n  title: Twice\n  artist: A\n"),
             Lyricsfile::Invalid
         ));
         assert!(matches!(

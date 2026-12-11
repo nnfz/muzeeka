@@ -85,6 +85,9 @@ pub struct PropertiesWindow {
     loading: bool,
     saving: bool,
     cover_busy: bool,
+    cover_finding: bool,
+    cover_candidates: Vec<muzeeka::audio::cover_search::CoverCandidate>,
+    cover_find_note: Option<String>,
     lyrics_busy: bool,
     bpm_busy: bool,
     bpm_detecting: bool,
@@ -241,6 +244,9 @@ impl PropertiesWindow {
             loading: true,
             saving: false,
             cover_busy: false,
+            cover_finding: false,
+            cover_candidates: Vec::new(),
+            cover_find_note: None,
             lyrics_busy: false,
             bpm_busy: false,
             bpm_detecting: false,
@@ -429,6 +435,9 @@ impl PropertiesWindow {
                     saved.title.clone(),
                     saved.artist.clone(),
                     saved.album.clone(),
+                    saved.genre.clone(),
+                    saved.year,
+                    saved.track_number,
                 );
                 cx.notify();
             });
@@ -450,16 +459,130 @@ impl PropertiesWindow {
         cx.notify();
     }
 
-    fn change_cover(&mut self, cx: &mut Context<Self>) {
-        if self.batch() || self.cover_busy {
+    fn find_cover(&mut self, cx: &mut Context<Self>) {
+        if self.cover_busy || self.cover_finding || self.snaps.is_empty() {
             return;
         }
-        let Some(snap) = self.primary().cloned() else {
-            return;
+        // For several tracks only the values they share are used as the query.
+        let shared = |pick: fn(&Snap) -> &str| -> String {
+            let first = pick(&self.snaps[0]).trim().to_string();
+            if self.snaps.iter().all(|snap| pick(snap).trim() == first) {
+                first
+            } else {
+                String::new()
+            }
         };
-        if is_stream_url(&snap.path) {
-            self.error = Some("Streams have no file to embed a cover into".into());
+        let artist = shared(|snap| snap.artist.as_str());
+        let title = shared(|snap| snap.title.as_str());
+        let album = shared(|snap| snap.album.as_str());
+        if artist.is_empty() && title.is_empty() && album.is_empty() {
+            self.error = Some("Fill in the title, artist or album to search for a cover".into());
             cx.notify();
+            return;
+        }
+        self.cover_finding = true;
+        self.cover_candidates.clear();
+        self.cover_find_note = None;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let album = (!album.is_empty()).then_some(album.as_str());
+                    muzeeka::audio::cover_search::search_candidates(&artist, &title, album)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cover_finding = false;
+                view.cover_find_note = if found.is_empty() {
+                    Some("No covers found".into())
+                } else if view.batch() {
+                    Some(format!(
+                        "Click a cover to embed it into {} tracks",
+                        view.snaps.len()
+                    ))
+                } else {
+                    Some("Click a cover to embed it".into())
+                };
+                view.cover_candidates = found;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_found_cover(&mut self, url: String, cx: &mut Context<Self>) {
+        self.run_cover_job(
+            move || muzeeka::audio::cover_search::download_cover(&url),
+            cx,
+        );
+    }
+
+    fn cover_results(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = if self.cover_finding {
+            Some("Searching iTunes and Deezer...".to_string())
+        } else {
+            self.cover_find_note.clone()
+        }?;
+        let tiles: Vec<AnyElement> = self
+            .cover_candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                let url = candidate.full_url.clone();
+                div()
+                    .id(SharedString::from(format!("cover-candidate-{index}")))
+                    .w(px(84.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .p(px(4.))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover_style(|style| style.bg(theme::hover()))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                            this.apply_found_cover(url.clone(), cx);
+                        }),
+                    )
+                    .child(
+                        gpui::img(candidate.thumb_url.clone())
+                            .size(px(76.))
+                            .rounded(px(4.))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .child(
+                        div()
+                            .w(px(76.))
+                            .overflow_hidden()
+                            .text_size(px(10.))
+                            .text_color(theme::text_muted())
+                            .whitespace_nowrap()
+                            .child(candidate.label.clone()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child(note),
+                )
+                .child(div().flex().flex_wrap().gap(px(4.)).children(tiles))
+                .into_any_element(),
+        )
+    }
+
+    fn change_cover(&mut self, cx: &mut Context<Self>) {
+        if self.cover_busy || self.snaps.is_empty() {
             return;
         }
         let picked = match menu::pick_image() {
@@ -471,21 +594,40 @@ impl PropertiesWindow {
                 return;
             }
         };
-        let bytes = match std::fs::read(&picked) {
-            Ok(bytes) if !bytes.is_empty() => bytes,
-            Ok(_) => {
-                self.error = Some("Image file is empty".into());
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.error = Some(format!("Could not read the image: {error}"));
-                cx.notify();
-                return;
-            }
-        };
         let mime = mime_for(&picked).map(str::to_string);
-        let siblings = self.session.read(cx).ids_for_audio_file(&snap.path);
+        self.run_cover_job(
+            move || match std::fs::read(&picked) {
+                Ok(bytes) if !bytes.is_empty() => Ok((bytes, mime)),
+                Ok(_) => Err("Image file is empty".to_string()),
+                Err(error) => Err(format!("Could not read the image: {error}")),
+            },
+            cx,
+        );
+    }
+
+    /// Embeds one image into every selected track. `fetch` runs in the background.
+    fn run_cover_job(
+        &mut self,
+        fetch: impl FnOnce() -> Result<(Vec<u8>, Option<String>), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cover_busy {
+            return;
+        }
+        let jobs: Vec<(Snap, Vec<TrackId>)> = self
+            .snaps
+            .iter()
+            .filter(|snap| !is_stream_url(&snap.path))
+            .map(|snap| {
+                let siblings = self.session.read(cx).ids_for_audio_file(&snap.path);
+                (snap.clone(), siblings)
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.error = Some("Streams have no file to embed a cover into".into());
+            cx.notify();
+            return;
+        }
         self.cover_busy = true;
         self.error = None;
         self.status = None;
@@ -493,17 +635,53 @@ impl PropertiesWindow {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(
-                    async move { write_cover_blocking(&snap, &bytes, mime.as_deref(), &siblings) },
-                )
+                .spawn(async move {
+                    let (bytes, mime) = fetch()?;
+                    let mut applied: Vec<(PathBuf, Vec<TrackId>)> = Vec::new();
+                    let mut handled: HashSet<TrackId> = HashSet::new();
+                    let mut failed = 0usize;
+                    let mut first_error = None;
+                    let mut message = String::new();
+                    for (snap, siblings) in &jobs {
+                        // Tracks of one CUE image share a single file.
+                        if handled.contains(&snap.id) {
+                            continue;
+                        }
+                        match write_cover_blocking(snap, &bytes, mime.as_deref(), siblings) {
+                            Ok((text, cover, ids)) => {
+                                handled.extend(ids.iter().copied());
+                                message = text;
+                                applied.push((cover, ids));
+                            }
+                            Err(error) => {
+                                failed += 1;
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                    }
+                    if applied.is_empty() {
+                        return Err(first_error.unwrap_or_else(|| "No cover was written".into()));
+                    }
+                    if jobs.len() > 1 {
+                        message = format!("Cover embedded into {} files", applied.len());
+                        if failed > 0 {
+                            message.push_str(&format!(", {failed} failed"));
+                        }
+                    }
+                    Ok((message, applied))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.cover_busy = false;
                 match result {
-                    Ok((message, cover, ids)) => {
+                    Ok((message, applied)) => {
                         view.status = Some(message);
+                        view.cover_candidates.clear();
+                        view.cover_find_note = None;
                         view.session.update(cx, |session, cx| {
-                            session.apply_cover_paths(&ids, Some(cover));
+                            for (cover, ids) in &applied {
+                                session.apply_cover_paths(ids, Some(cover.clone()));
+                            }
                             cx.notify();
                         });
                     }
@@ -1241,21 +1419,73 @@ impl PropertiesWindow {
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let section = self.section;
+        let content = match section {
+            Section::Metadata => self.metadata(cx),
+            Section::Details => self.details(cx),
+            Section::Lyrics => self.lyrics(cx),
+            Section::Muzeeka => self.muzeeka(cx),
+        };
+        let footer = match section {
+            Section::Metadata => self.status_bar(
+                self.error.clone(),
+                self.status.clone(),
+                self.changed
+                    .is_empty()
+                    .then_some("")
+                    .unwrap_or("Unsaved changes"),
+                cx,
+                true,
+            ),
+            Section::Details => self.status_bar(None, None, "", cx, false),
+            Section::Lyrics => {
+                let dirty_label = if self.lyrics_dirty {
+                    "Unsaved lyrics changes"
+                } else {
+                    ""
+                };
+                self.status_bar(
+                    self.lyrics_error.clone(),
+                    self.lyrics_status.clone(),
+                    dirty_label,
+                    cx,
+                    false,
+                )
+            }
+            Section::Muzeeka => {
+                let muted = if self.video_path.is_some() {
+                    "Video background active"
+                } else if self.rate_override.is_some() {
+                    "Speed override active"
+                } else {
+                    ""
+                };
+                self.status_bar(
+                    self.extra_error.clone(),
+                    self.extra_status.clone(),
+                    muted,
+                    cx,
+                    false,
+                )
+            }
+        };
         div()
             .flex_1()
             .min_w(px(0.))
             .h_full()
+            .flex()
+            .flex_col()
             .rounded_md()
             .bg(theme::bg_surface())
-            .id("properties-body")
-            .overflow_y_scroll()
-            .p(px(16.))
-            .child(match section {
-                Section::Metadata => self.metadata(cx),
-                Section::Details => self.details(cx),
-                Section::Lyrics => self.lyrics(cx),
-                Section::Muzeeka => self.muzeeka(cx),
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .id("properties-body")
+                    .overflow_y_scroll()
+                    .p(px(16.))
+                    .child(content),
+            )
+            .child(div().flex_none().px(px(16.)).pb(px(12.)).child(footer))
             .into_any_element()
     }
 
@@ -1355,19 +1585,34 @@ impl PropertiesWindow {
                                     .child(tech_line),
                             )
                             .child(self.button(
+                                "properties-find-cover",
+                                if self.cover_finding {
+                                    "Searching...".into()
+                                } else {
+                                    "Find cover...".into()
+                                },
+                                !self.cover_busy && !self.cover_finding
+                                    && !stream
+                                    && !self.loading,
+                                false,
+                                cx,
+                                |this, cx| this.find_cover(cx),
+                            ))
+                            .child(self.button(
                                 "properties-cover",
                                 if self.cover_busy {
                                     "Embedding…".into()
                                 } else {
                                     "Change cover…".into()
                                 },
-                                !self.batch() && !self.cover_busy && !stream && !self.loading,
+                                !self.cover_busy && !stream && !self.loading,
                                 false,
                                 cx,
                                 |this, cx| this.change_cover(cx),
                             )),
                     ),
             )
+            .children(self.cover_results(cx))
             .child(
                 div()
                     .h(px(32.))
@@ -1392,13 +1637,6 @@ impl PropertiesWindow {
                     .bg(theme::bg_deep())
                     .children(list),
             )
-            .child(self.status_bar(
-                self.error.clone(),
-                self.status.clone(),
-                self.changed.is_empty().then_some("").unwrap_or("Unsaved changes"),
-                cx,
-                true,
-            ))
             .into_any_element()
     }
 
@@ -1449,7 +1687,7 @@ impl PropertiesWindow {
             .into_any_element()
     }
 
-    fn details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn details(&mut self, _cx: &mut Context<Self>) -> AnyElement {
         let snap = self.primary().cloned();
         let groups = detail_groups(&self.tech, snap.as_ref());
         div()
@@ -1490,7 +1728,6 @@ impl PropertiesWindow {
                     }))
                     .into_any_element()
             }))
-            .child(self.status_bar(None, None, "", cx, false))
             .into_any_element()
     }
 
@@ -1499,11 +1736,6 @@ impl PropertiesWindow {
         let snap = self.primary().cloned();
         let suggestions = self.suggestion_lists();
         let menu = self.search_menu;
-        let dirty_label = if self.lyrics_dirty {
-            "Unsaved lyrics changes"
-        } else {
-            ""
-        };
         div()
             .flex()
             .flex_col()
@@ -1588,13 +1820,6 @@ impl PropertiesWindow {
                     .border_color(theme::border())
                     .child(self.lyrics_field.clone()),
             )
-            .child(self.status_bar(
-                self.lyrics_error.clone(),
-                self.lyrics_status.clone(),
-                dirty_label,
-                cx,
-                false,
-            ))
             .when(snap.is_none(), |col| col)
             .into_any_element()
     }
@@ -2066,19 +2291,6 @@ impl PropertiesWindow {
                         ))
                     }),
             )
-            .child(self.status_bar(
-                self.extra_error.clone(),
-                self.extra_status.clone(),
-                if self.video_path.is_some() {
-                    "Video background active"
-                } else if self.rate_override.is_some() {
-                    "Speed override active"
-                } else {
-                    ""
-                },
-                cx,
-                false,
-            ))
             .into_any_element()
     }
 
@@ -2593,6 +2805,9 @@ struct SavedTrack {
     title: String,
     artist: String,
     album: String,
+    genre: String,
+    year: Option<u32>,
+    track_number: Option<u32>,
 }
 
 struct SaveOutcome {
@@ -2661,6 +2876,9 @@ fn save_tags_blocking(
                     title: fields.title.unwrap_or_default(),
                     artist: fields.artist.unwrap_or_default(),
                     album: fields.album.unwrap_or_default(),
+                    genre: fields.genre.unwrap_or_default(),
+                    year: fields.year.filter(|year| *year > 0),
+                    track_number: fields.track_number.filter(|number| *number > 0),
                 });
             }
             Err(error) => failures.push(format!("{}: {error}", file_name(&snap.path))),

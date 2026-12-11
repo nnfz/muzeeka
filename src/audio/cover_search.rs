@@ -500,6 +500,161 @@ fn https_url(url: &str) -> Option<String> {
     }
 }
 
+/// One selectable cover for the properties window.
+#[derive(Debug, Clone)]
+pub struct CoverCandidate {
+    pub label: String,
+    pub thumb_url: String,
+    pub full_url: String,
+}
+
+/// Looks up several cover candidates on iTunes and Deezer without strict matching.
+pub fn search_candidates(artist: &str, title: &str, album: Option<&str>) -> Vec<CoverCandidate> {
+    let artist = artist.trim();
+    let title = title.trim();
+    let mut found: Vec<CoverCandidate> = Vec::new();
+    let mut push = |candidate: CoverCandidate| {
+        if !found
+            .iter()
+            .any(|known| known.full_url == candidate.full_url)
+        {
+            found.push(candidate);
+        }
+    };
+    let mut terms = vec![format!("{artist} {title}").trim().to_string()];
+    if let Some(album) = album.map(str::trim).filter(|album| !album.is_empty()) {
+        terms.push(format!("{artist} {album}").trim().to_string());
+    }
+    for term in terms.iter().filter(|term| !term.is_empty()) {
+        let url = format!(
+            "{ITUNES_SEARCH}?term={}&media=music&entity=song&limit=10",
+            urlencoding::encode(term)
+        );
+        let itunes = paced(&ITUNES_GATE, ITUNES_GAP, || {
+            match http_get_json::<ItunesSearch>("itunes", &url) {
+                Ok(body) => LookupOutcome::Found(join_lines(body.map(|search| {
+                    search
+                        .results
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|hit| {
+                            let full = enlarge_itunes_art(hit.artwork_url100.as_deref()?)?;
+                            let thumb = full.replacen("600x600", "200x200", 1);
+                            Some(format!(
+                                "{}\t{}\t{}\t{}",
+                                hit.artist_name.unwrap_or_default(),
+                                hit.collection_name.unwrap_or_default(),
+                                thumb,
+                                full
+                            ))
+                        })
+                        .collect()
+                }))),
+                Err(outcome) => outcome,
+            }
+        });
+        for line in found_lines(itunes) {
+            if let Some(candidate) = parse_candidate(&line, "iTunes") {
+                push(candidate);
+            }
+        }
+
+        let url = format!("{DEEZER_SEARCH}?q={}&limit=10", urlencoding::encode(term));
+        let deezer = paced(&DEEZER_GATE, DEEZER_GAP, || {
+            match http_get_json::<DeezerSearch>("deezer", &url) {
+                Ok(body) => LookupOutcome::Found(join_lines(body.map(|search| {
+                    search
+                        .data
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|hit| {
+                            let album = hit.album?;
+                            let full = deezer_art(&album)?;
+                            let thumb = album
+                                .cover_medium
+                                .as_deref()
+                                .and_then(usable_deezer_art)
+                                .unwrap_or_else(|| full.clone());
+                            Some(format!(
+                                "{}\t{}\t{}\t{}",
+                                hit.artist
+                                    .and_then(|artist| artist.name)
+                                    .unwrap_or_default(),
+                                album.title.unwrap_or_default(),
+                                thumb,
+                                full
+                            ))
+                        })
+                        .collect()
+                }))),
+                Err(outcome) => outcome,
+            }
+        });
+        for line in found_lines(deezer) {
+            if let Some(candidate) = parse_candidate(&line, "Deezer") {
+                push(candidate);
+            }
+        }
+    }
+    found
+}
+
+fn join_lines(lines: Option<Vec<String>>) -> String {
+    lines.unwrap_or_default().join("\n")
+}
+
+fn found_lines(outcome: LookupOutcome) -> Vec<String> {
+    match outcome {
+        LookupOutcome::Found(text) => text.lines().map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_candidate(line: &str, source: &str) -> Option<CoverCandidate> {
+    let mut parts = line.split('\t');
+    let artist = parts.next()?.trim();
+    let album = parts.next()?.trim();
+    let thumb_url = parts.next()?.to_string();
+    let full_url = parts.next()?.to_string();
+    let label = match (artist.is_empty(), album.is_empty()) {
+        (false, false) => format!("{artist} - {album} ({source})"),
+        (false, true) => format!("{artist} ({source})"),
+        (true, false) => format!("{album} ({source})"),
+        (true, true) => source.to_string(),
+    };
+    Some(CoverCandidate {
+        label,
+        thumb_url,
+        full_url,
+    })
+}
+
+/// Downloads a cover image. Returns the bytes and the server's content type.
+pub fn download_cover(url: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    let url = https_url(url).ok_or_else(|| "Unsupported cover URL".to_string())?;
+    let mut response = http_agent()
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| format!("Could not download the cover: {error}"))?;
+    let mime = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+        .filter(|value| value.starts_with("image/"));
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(20 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|error| format!("Could not download the cover: {error}"))?;
+    if bytes.is_empty() {
+        return Err("The downloaded cover is empty".into());
+    }
+    Ok((bytes, mime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

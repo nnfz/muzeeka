@@ -36,6 +36,35 @@ pub enum SyncType {
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     pub sync: SyncType,
+    /// Where the text came from, when the fetcher recorded it.
+    pub source: Option<String>,
+    /// Songwriters named by the file.
+    pub writers: Vec<String>,
+}
+
+fn credits(doc: &roxmltree::Document) -> (Option<String>, Vec<String>) {
+    let clean = |node: roxmltree::Node| {
+        text_of(node)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let source = doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "muzeeka-source")
+        .map(clean)
+        .filter(|text| !text.is_empty());
+    let mut writers: Vec<String> = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "songwriter")
+    {
+        let name = clean(node);
+        if !name.is_empty() && !writers.contains(&name) {
+            writers.push(name);
+        }
+    }
+    (source, writers)
 }
 
 pub fn parse(ttml: &str, song_ms: u32) -> Option<Lyrics> {
@@ -83,9 +112,12 @@ pub fn parse(ttml: &str, song_ms: u32) -> Option<Lyrics> {
         .iter()
         .all(|(line, _)| line.start_ms == 0 && line.parts.is_empty())
     {
+        let (source, writers) = credits(&doc);
         return Some(Lyrics {
             lines: parsed.into_iter().map(|(line, _)| line).collect(),
             sync: SyncType::None,
+            source,
+            writers,
         });
     }
     let (mut lines, backing): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
@@ -104,7 +136,13 @@ pub fn parse(ttml: &str, song_ms: u32) -> Option<Lyrics> {
     } else {
         SyncType::Line
     };
-    Some(Lyrics { lines, sync })
+    let (source, writers) = credits(&doc);
+    Some(Lyrics {
+        lines,
+        sync,
+        source,
+        writers,
+    })
 }
 
 fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
@@ -662,6 +700,14 @@ mod tests {
         assert_eq!(first.agent.as_deref(), Some("v1"));
         assert!(lyrics.lines[2].parts[1].background);
         assert!(lyrics.lines[3].instrumental);
+    }
+
+    #[test]
+    fn reads_source_and_songwriters() {
+        let ttml = r#"<tt><muzeeka-source>Apple Music</muzeeka-source><songwriter>A One</songwriter><songwriter>B Two</songwriter><body><p begin="1s" end="2s">Hi</p></body></tt>"#;
+        let lyrics = parse(ttml, 5_000).expect("parsed");
+        assert_eq!(lyrics.source.as_deref(), Some("Apple Music"));
+        assert_eq!(lyrics.writers, vec!["A One", "B Two"]);
     }
 
     #[test]

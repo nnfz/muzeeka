@@ -78,3 +78,5 @@ muzeeka integrates several powerful third-party libraries and CLI tools to handl
 This project is licensed under the MIT License. See [LICENSE](LICENSE) for the full text. 
 
 *Note: The MIT license applies only to the source code of muzeeka itself, not to the pre-compiled third-party binaries (such as BASS or FFmpeg) required to run the application.*
+
+ppy пидорас

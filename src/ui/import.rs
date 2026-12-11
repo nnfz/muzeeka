@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::imageops::FilterType;
@@ -1019,7 +1020,7 @@ fn apply_tags(file: &mut MusicFile, path: &Path, covers: &Path) {
         return;
     };
     file.title = owned_text(tag.title());
-    file.artist = owned_text(tag.artist());
+    file.artist = owned_text(tag.artist()).map(|artist| catalog::normalize_artists(&artist));
     file.album = owned_text(tag.album());
     file.genre = owned_text(tag.genre());
     file.track_number = tag.track();
@@ -1117,7 +1118,13 @@ fn store_cover_bytes(bytes: &[u8], covers: &Path) -> Option<(String, String)> {
     let id = cover_content_id(bytes);
     let thumb = covers.join(format!("c-{id}-thumb.webp"));
     let full = covers.join(format!("c-{id}-full.jpg"));
-    if !thumb.is_file() {
+    // During a forced rebuild every cover id is regenerated exactly once per run.
+    let force = FORCE_COVERS.load(Ordering::Relaxed)
+        && forced_done()
+            .lock()
+            .map(|mut done| done.insert(id.clone()))
+            .unwrap_or(false);
+    if force || !thumb.is_file() {
         let image = image::load_from_memory(bytes).ok()?;
         let (width, height) = image::GenericImageView::dimensions(&image);
         let thumb_image = if width <= 96 && height <= 96 {
@@ -1128,7 +1135,7 @@ fn store_cover_bytes(bytes: &[u8], covers: &Path) -> Option<(String, String)> {
         thumb_image
             .save_with_format(&thumb, ImageFormat::WebP)
             .ok()?;
-        if !full.is_file() {
+        if force || !full.is_file() {
             let full_image = if width <= 1400 && height <= 1400 {
                 image
             } else {
@@ -1143,6 +1150,207 @@ fn store_cover_bytes(bytes: &[u8], covers: &Path) -> Option<(String, String)> {
             full.to_string_lossy().to_string(),
         )
     })
+}
+
+static FORCE_COVERS: AtomicBool = AtomicBool::new(false);
+static FORCED_DONE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn forced_done() -> &'static Mutex<HashSet<String>> {
+    FORCED_DONE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RebuildMode {
+    /// Regenerate every cached cover from the audio files and drop unused ones.
+    Covers,
+    /// Re-read tags, duration and covers of every track.
+    Library,
+}
+
+/// Re-reads the library from disk. `progress` is `(done, total)`.
+pub(crate) fn rebuild_library(
+    db: &Connection,
+    mode: RebuildMode,
+    done: &AtomicUsize,
+    total: &AtomicUsize,
+) -> Result<String, String> {
+    let roots = catalog::load_roots(db)?;
+    let covers = catalog::app_data_dir().join("covers");
+    fs::create_dir_all(&covers).map_err(|error| format!("Could not create covers: {error}"))?;
+
+    struct Job {
+        id: i64,
+        path: PathBuf,
+        cue: bool,
+    }
+    let mut jobs = Vec::new();
+    {
+        let mut statement = db
+            .prepare("SELECT id, root_id, rel_path, audio_rel_path FROM tracks")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let (id, root_id, rel, audio_rel) = row.map_err(|error| error.to_string())?;
+            if paths::is_stream_url(&rel) {
+                continue;
+            }
+            let cue = rel.contains(CUE_PATH_MARKER);
+            let source = match audio_rel.as_deref().filter(|path| !path.is_empty()) {
+                Some(audio) => audio.to_string(),
+                None => rel
+                    .split(CUE_PATH_MARKER)
+                    .next()
+                    .unwrap_or(&rel)
+                    .to_string(),
+            };
+            let path = catalog::resolve_path(&roots, root_id, &source);
+            jobs.push(Job {
+                id,
+                path: PathBuf::from(path),
+                cue,
+            });
+        }
+    }
+    done.store(0, Ordering::Relaxed);
+    total.store(jobs.len(), Ordering::Relaxed);
+
+    if mode == RebuildMode::Covers {
+        if let Ok(mut set) = forced_done().lock() {
+            set.clear();
+        }
+        FORCE_COVERS.store(true, Ordering::Relaxed);
+    }
+
+    struct Fresh {
+        id: i64,
+        file: Option<MusicFile>,
+        cover_id: Option<String>,
+    }
+    let fresh: Vec<Option<Fresh>> = jobs
+        .par_iter()
+        .map(|job| {
+            let result = if !job.path.is_file() {
+                None
+            } else if job.cue || mode == RebuildMode::Covers {
+                stored_cover_paths(&job.path, &covers).map(|(thumb, _)| Fresh {
+                    id: job.id,
+                    file: None,
+                    cover_id: cover_id_from_path(&thumb),
+                })
+            } else {
+                read_audio(&job.path, &covers)
+                    .filter(|file| file.duration_secs.is_some())
+                    .map(|file| Fresh {
+                        id: job.id,
+                        cover_id: cover_id_from_paths(
+                            file.cover_path.as_deref(),
+                            file.cover_path_full.as_deref(),
+                        ),
+                        file: Some(file),
+                    })
+            };
+            done.fetch_add(1, Ordering::Relaxed);
+            result
+        })
+        .collect();
+    FORCE_COVERS.store(false, Ordering::Relaxed);
+
+    let mut updated = 0usize;
+    let tx = db
+        .unchecked_transaction()
+        .map_err(|error| format!("Could not start rebuild: {error}"))?;
+    for item in fresh.iter().flatten() {
+        match &item.file {
+            Some(file) => {
+                tx.execute(
+                    "UPDATE tracks SET size = ?2, title = ?3, artist = ?4, album = ?5,
+                            duration_secs = COALESCE(?6, duration_secs), year = ?7,
+                            track_number = ?8, genre = ?9, cover_id = COALESCE(?10, cover_id)
+                      WHERE id = ?1",
+                    params![
+                        item.id,
+                        i64::try_from(file.size).unwrap_or(i64::MAX),
+                        blank_to_none(file.title.as_deref()),
+                        blank_to_none(file.artist.as_deref()),
+                        blank_to_none(file.album.as_deref()),
+                        file.duration_secs,
+                        file.year.map(i64::from),
+                        file.track_number.map(i64::from),
+                        blank_to_none(file.genre.as_deref()),
+                        item.cover_id,
+                    ],
+                )
+                .map_err(|error| format!("Could not update track: {error}"))?;
+            }
+            None => {
+                if let Some(cover_id) = &item.cover_id {
+                    tx.execute(
+                        "UPDATE tracks SET cover_id = ?2 WHERE id = ?1",
+                        params![item.id, cover_id],
+                    )
+                    .map_err(|error| format!("Could not update cover: {error}"))?;
+                }
+            }
+        }
+        updated += 1;
+    }
+    tx.commit()
+        .map_err(|error| format!("Could not save rebuild: {error}"))?;
+    let skipped = jobs.len() - updated;
+
+    let mut freed = 0u64;
+    if mode == RebuildMode::Covers {
+        let mut used = HashSet::new();
+        let mut statement = db
+            .prepare("SELECT DISTINCT cover_id FROM tracks WHERE cover_id IS NOT NULL")
+            .map_err(|error| error.to_string())?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        for id in ids.flatten() {
+            used.insert(id.trim().to_ascii_lowercase());
+        }
+        if let Ok(entries) = fs::read_dir(&covers) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(id) = path.to_str().and_then(cover_id_from_path) else {
+                    continue;
+                };
+                if used.contains(&id) {
+                    continue;
+                }
+                let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                if fs::remove_file(&path).is_ok() {
+                    freed += size;
+                }
+            }
+        }
+    }
+
+    let what = match mode {
+        RebuildMode::Covers => "Covers rebuilt",
+        RebuildMode::Library => "Library rescanned",
+    };
+    let mut message = format!("{what}: {updated} of {} tracks", jobs.len());
+    if skipped > 0 {
+        message.push_str(&format!(", {skipped} skipped (missing or unreadable)"));
+    }
+    if freed > 0 {
+        message.push_str(&format!(
+            ", freed {:.1} MB of unused covers",
+            freed as f64 / 1_048_576.0
+        ));
+    }
+    Ok(message)
 }
 
 fn cover_content_id(data: &[u8]) -> String {

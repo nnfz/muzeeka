@@ -5,6 +5,7 @@ use gpui::{
 };
 use std::time::Duration;
 
+use crate::ui::components::LikeButton;
 use crate::ui::cover::cover_art;
 use crate::ui::icons::{self, icon_scaled, scaled_disc};
 use crate::ui::main_window::{MainWindow, SliderDrag};
@@ -138,7 +139,7 @@ impl MainWindow {
             .h(px(86.))
             .flex()
             .flex_col()
-            .rounded_md()
+            .rounded_lg()
             .bg(theme::bg_surface())
             .px(px(8.))
             .child(
@@ -241,16 +242,16 @@ impl MainWindow {
                             ),
                     )
                     .when_some(current_like, |row, (track_id, liked)| {
-                        row.child(self.like_button(
-                            SharedString::from(format!("transport-like-{}", track_id.0)),
-                            liked,
-                            track_id,
-                            58.,
-                            16.,
-                            theme::text(),
-                            false,
-                            cx,
-                        ))
+                        row.child(
+                            LikeButton::new(
+                                SharedString::from(format!("transport-like-{}", track_id.0)),
+                                liked,
+                            )
+                            .slot(58.)
+                            .icon_size(16.)
+                            .idle(theme::text())
+                            .track(self, track_id, cx),
+                        )
                     }),
             )
             .into_any_element()
@@ -601,22 +602,6 @@ impl MainWindow {
                     }
                 }),
             )
-            .when(show_percent, |slider| {
-                slider.child(
-                    div()
-                        .absolute()
-                        .bottom(px(18.))
-                        .left(relative(value))
-                        .ml(px(-20.))
-                        .w(px(40.))
-                        .flex()
-                        .justify_center()
-                        .py(px(2.))
-                        .text_size(px(11.))
-                        .text_color(theme::text_secondary())
-                        .child(format!("{}%", (value * 100.0).round() as i32)),
-                )
-            })
             .child(
                 canvas(
                     move |bounds, _window, app| {
@@ -668,6 +653,46 @@ impl MainWindow {
                         |thumb, phase| thumb.opacity(phase.0),
                     )
             })
+            .when(kind == SliderDrag::Volume, |slider| {
+                slider.child(self.volume_percent(value, show_percent))
+            })
+            .into_any_element()
+    }
+
+    /// Volume percent above the thumb. Enter rises a little and fades in.
+    /// Exit continues up from the resting spot and fades out. A newly mounted
+    /// slider, such as the fullscreen bar, starts hidden so a finished tip
+    /// does not replay that exit.
+    fn volume_percent(&self, value: f32, show: bool) -> AnyElement {
+        const TRAVEL: f32 = 6.;
+        const REST: f32 = 14.;
+        div()
+            .absolute()
+            .left(relative(value))
+            .ml(px(-20.))
+            .w(px(40.))
+            .flex()
+            .justify_center()
+            .py(px(2.))
+            .text_size(px(11.))
+            .text_color(theme::text_secondary())
+            .child(format!("{}%", (value * 100.0).round() as i32))
+            .with_spring(
+                "volume-percent",
+                Self::smooth_spring(show).from(false),
+                move |tip, phase| {
+                    let t = phase.0.clamp(0.0, 1.0);
+                    // Settled-hidden parks below at opacity 0. The exit path
+                    // stays upward until the label is clear, then the park
+                    // jumps while it cannot be seen.
+                    let bottom = if show || t < 0.02 {
+                        REST - TRAVEL * (1.0 - t)
+                    } else {
+                        REST + TRAVEL * (1.0 - t)
+                    };
+                    tip.bottom(px(bottom)).opacity(t)
+                },
+            )
             .into_any_element()
     }
 
