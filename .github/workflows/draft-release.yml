@@ -1,0 +1,122 @@
+name: Draft Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия релиза (например v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Пометить как pre-release"
+        required: true
+        type: boolean
+        default: true
+      notes:
+        description: "Дополнительное описание (необязательно)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: draft-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: muzeeka
+
+jobs:
+  draft-release:
+    name: Build & create draft release
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: "main"
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Validate version
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+([-+][0-9A-Za-z.\-]+)?$') {
+            Write-Error "Версия должна быть в формате vX.Y.Z (например v0.1.0), получено: $env:VERSION"
+            exit 1
+          }
+
+      - name: Check version matches Cargo.toml
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $m = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $cargo = $m.Matches[0].Groups[1].Value
+          $want = $env:VERSION.TrimStart('v') -replace '[-+].*$', ''
+          if ($cargo -ne $want) {
+            Write-Error "Версия в Cargo.toml ($cargo) не совпадает с введённой ($env:VERSION). Обновите Cargo.toml."
+            exit 1
+          }
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release
+        run: cargo build --release --bin ${{ env.BIN_NAME }}
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $name = "$env:BIN_NAME-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+
+          Copy-Item "target/release/$env:BIN_NAME.exe" "dist/$name/"
+          Get-ChildItem "target/release/*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination "dist/$name/"
+          foreach ($f in "README.md", "LICENSE") {
+            if (Test-Path $f) { Copy-Item $f "dist/$name/" }
+          }
+
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
+          Get-FileHash "dist/$name.zip" -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $name.zip" } |
+            Out-File -Encoding ascii "dist/$name.zip.sha256"
+
+          "ASSET=dist/$name.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "ASSET_SHA=dist/$name.zip.sha256" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muzeeka-${{ inputs.version }}-windows-x64
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET_SHA }}
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version }}
+          name: muzeeka ${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          body: ${{ inputs.notes }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET_SHA }}
