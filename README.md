@@ -3,7 +3,7 @@
 [![GPUI](https://img.shields.io/badge/GPUI-gray)](https://gpui.rs/)
 [![Bass Audio Library](https://img.shields.io/badge/BASS-Audio_Library-red)](https://www.un4seen.com/)
 
-<img src="readme/header_w-bg.png" alt="muzeeka" width="auto" />
+<img src=".github/readme/header_w-bg.png" alt="muzeeka" width="auto" />
 
 The app is currently in the process of transitioning from WebView to native code.
 
