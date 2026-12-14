@@ -49,7 +49,7 @@ const LINE_HOVER_PAD_X: f32 = 14.;
 const LINE_HOVER_PAD_Y: f32 = 8.;
 const WORD_SPACE_EM: f32 = 0.26;
 /// Blur in px for a line this many rows from the sung one, capped at the last.
-const BLUR_BY_DISTANCE: [f32; 4] = [0.0, 0.9, 1.8, 2.6];
+const BLUR_BY_DISTANCE: [f32; 4] = [0.0, 1.0, 1.8, 2.6];
 const BLUR_EASE_MS: f64 = 380.0;
 /// A blur below this is not worth an offscreen pass.
 const BLUR_MIN_PX: f32 = 0.2;
