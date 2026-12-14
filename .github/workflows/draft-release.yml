@@ -84,6 +84,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
 
           Copy-Item "target/release/$env:BIN_NAME.exe" "dist/$name/"
+          Copy-Item "src/bin/*" "dist/$name/" -Recurse -Force
           Get-ChildItem "target/release/*.dll" -ErrorAction SilentlyContinue |
             Copy-Item -Destination "dist/$name/"
           foreach ($f in "README.md", "LICENSE") {
