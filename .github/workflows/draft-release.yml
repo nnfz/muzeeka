@@ -37,7 +37,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: "main"
           submodules: recursive
@@ -81,12 +81,15 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           $name = "$env:BIN_NAME-$env:VERSION-windows-x64"
-          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$name/bin" | Out-Null
 
           Copy-Item "target/release/$env:BIN_NAME.exe" "dist/$name/"
-          Copy-Item "src/bin/*" "dist/$name/" -Recurse -Force
           Get-ChildItem "target/release/*.dll" -ErrorAction SilentlyContinue |
             Copy-Item -Destination "dist/$name/"
+
+          # бинарники, скачанные build.rs: bin/ и bin/bass/
+          Copy-Item "src/bin/*" "dist/$name/bin/" -Recurse -Force
+
           foreach ($f in "README.md", "LICENSE") {
             if (Test-Path $f) { Copy-Item $f "dist/$name/" }
           }
@@ -100,7 +103,7 @@ jobs:
           "ASSET_SHA=dist/$name.zip.sha256" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: muzeeka-${{ inputs.version }}-windows-x64
           path: |
@@ -108,7 +111,7 @@ jobs:
             ${{ env.ASSET_SHA }}
 
       - name: Create draft release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.version }}
           name: muzeeka ${{ inputs.version }}
