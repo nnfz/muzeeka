@@ -74,6 +74,8 @@ windows = { version = "0.62", features = [
 
 [build-dependencies]
 embed-resource = "3.0"
+ureq = { version = "3", features = ["platform-verifier"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 opt-level = 1
